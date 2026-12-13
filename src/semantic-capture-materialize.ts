@@ -8,7 +8,7 @@ import { scoreMemoryWorth } from "./memory-worth";
 import { scanSecrets, shouldBlockPersistence } from "./secret-scanner";
 import { buildCandidateTrustMetadata } from "./trust";
 import type { OriginalTurn } from "./semantic-assessment";
-import type { SemanticCapturePlan } from "./semantic-capture-plan";
+import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION, type SemanticCapturePlan } from "./semantic-capture-plan";
 import type { CaptureCandidate } from "./types";
 
 export interface SemanticMaterializationSummary {
@@ -97,17 +97,17 @@ export function materializeSemanticCaptureCandidates(
     const candidate: CaptureCandidate = {
       id, created_at: now,
       source: { type: "direct_user_instruction", ref: sourceRef },
-      text: entry.quote, tags: ["capture", "project_convention", "semantic-proposition"],
+      text: entry.quote, tags: [...SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION.tags],
       evidence_refs: [ev.id], evidence_ids: [ev.id],
-      confidence: 0.9, status: "new", ruleType: "convention",
-      memory_kind: "instruction", worth_decision: worth.decision,
+      confidence: 0.9, status: "new", ruleType: SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION.ruleType,
+      memory_kind: SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION.memoryKind, worth_decision: worth.decision,
       worth_score: worth.worth_score, worth_reasons: worth.reasons,
       ...trust,
       // No model-derived authority; subsequent independently verified
       // transcript and fresh semantic policy must grant it separately.
       promotion_eligibility: "review_only",
       capture_source: capturedSource,
-      capture_intent: "project_convention",
+      capture_intent: SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION.captureIntent,
       scope_targets: [{
         type: "project", project: verifiedProjectId,
         confidence: 0.9, basis: ["semantic_source_span", "requires_transcript_proof"],

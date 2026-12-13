@@ -1,6 +1,8 @@
 import { loadActiveRecords } from "./store";
 import { matchCandidateToRecords } from "./matching";
 import { verifyCandidate } from "./verifier";
+import { getCandidateMemoryKey } from "./memory-key";
+import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION } from "./semantic-capture-plan";
 import type { CaptureCandidate } from "./types";
 
 /**
@@ -24,6 +26,22 @@ export function semanticAutoCurrentStateAllowsNewAdd(
     || candidate.scope_targets[0]?.type !== "project"
     || !candidate.scope_targets[0].project) return false;
 
+  // Source-v2 in this lane always materializes the same classification.
+  // Tags, rule type and profile participate in canonical identity; simply
+  // clearing the stored key still leaves matching dependent on editable
+  // metadata. Hold edited candidates for supervised review, rather than
+  // silently rewriting them or granting a different canonical identity.
+  const policy = SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION;
+  if (!Array.isArray(candidate.tags)
+    || candidate.tags.length !== policy.tags.length
+    || !policy.tags.every((tag, index) => candidate.tags[index] === tag)
+    || candidate.ruleType !== policy.ruleType
+    || candidate.capture_intent !== policy.captureIntent
+    || candidate.memory_kind !== policy.memoryKind
+    // This v2 materializer has no explicit resource/profile routing.
+    || candidate.profile_id !== undefined
+    || candidate.resource_id !== undefined) return false;
+
   const active = loadActiveRecords(root);
   // Stored match metadata and an attacker-supplied normalized_key are not
   // authorization. Re-derive the key and matching state from the authenticated
@@ -35,6 +53,10 @@ export function semanticAutoCurrentStateAllowsNewAdd(
     matched_memory_ids: undefined,
     match_reasons: undefined,
   };
+  // A custom persisted key can also affect the curator's emitted record.
+  // Permit only absence or agreement with the policy-derived key.
+  if (candidate.normalized_key !== undefined
+    && candidate.normalized_key !== getCandidateMemoryKey(forMatch)) return false;
   const match = matchCandidateToRecords(forMatch, active);
   // Even strengthens_existing / updates_existing are review paths:
   // similarity is not independent permission to add a second rule.

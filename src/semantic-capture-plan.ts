@@ -49,6 +49,16 @@ export interface SemanticCapturePlan {
   readonly automaticPromotionAuthorized: false;
 }
 
+/** Classification is fixed by the narrow source-v2 project lane, not by
+ * editable inbox fields or the assessor. Keep capture and automatic policy
+ * on the same versioned definition. */
+export const SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION = Object.freeze({
+  tags: Object.freeze(["capture", "project_convention", "semantic-proposition"]),
+  ruleType: "convention" as const,
+  captureIntent: "project_convention" as const,
+  memoryKind: "instruction" as const,
+});
+
 const digest = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 function route(p: SemanticProposition, mixed: boolean): [SemanticCaptureRoute, SemanticCaptureReason] {

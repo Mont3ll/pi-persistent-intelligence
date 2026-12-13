@@ -15,10 +15,10 @@ import { readEvidenceRecords } from "../../src/evidence";
 import { issueSemanticAutoPermit } from "../../src/semantic-auto-permit";
 import { applyPatch } from "../../src/patch";
 import { readCanonicalGeneration } from "../../src/governance-generation";
-import { listCandidates } from "../../src/inbox";
+import { listCandidates, replaceCandidates } from "../../src/inbox";
 import { loadActiveRecords } from "../../src/store";
 import { matchCandidateToRecords } from "../../src/matching";
-import type { MemoryPatch, MemoryRecord } from "../../src/types";
+import type { CaptureCandidate, MemoryPatch, MemoryRecord } from "../../src/types";
 
 const now = "2026-11-08T10:00:00.000Z";
 const policy = "For this project, always run the lapis integrity audit.";
@@ -159,6 +159,64 @@ describe("R4 semantic auto conflict and proposal generation fencing", () => {
       expect(result.applied_ops).toBe(0);
       expect(loadActiveRecords(f.root)).toHaveLength(1);
       expect(readCanonicalGeneration(f.root)).toBe(1);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+
+  const classificationEdits: { label: string; changes: Partial<CaptureCandidate> }[] = [
+    { label: "erased tags", changes: { tags: [] } },
+    { label: "unrelated tag", changes: { tags: ["unrelated-topic"] } },
+    { label: "changed rule type", changes: { ruleType: "testing" } },
+    { label: "changed profile", changes: { profile_id: "other-profile" } },
+    { label: "changed normalized key", changes: { normalized_key: "unrelated-custom-key" } },
+  ];
+  for (const edit of classificationEdits) {
+    test("opposed canonical rule holds after " + edit.label, async () => {
+      const f = setup();
+      try {
+        const candidate = seedCandidate(f);
+        ownerWrite(f, "mem_owner_opposed_classification",
+          "For this project, do not run the lapis integrity audit.");
+        expect(semanticAutoCurrentStateAllowsNewAdd(f.root, candidate)).toBe(false);
+        const edited: CaptureCandidate = {
+          ...candidate, match_kind: "new", matched_memory_ids: [],
+          match_reasons: [], ...edit.changes,
+        };
+        replaceCandidates(f.root, [edited]);
+        expect(semanticAutoCurrentStateAllowsNewAdd(f.root, listCandidates(f.root)[0]!)).toBe(false);
+        const result = await promoteSemanticTurnAutomatically(options(f));
+        expect(result.applied_ops).toBe(0);
+        expect(result.status).toBe("held");
+        expect(loadActiveRecords(f.root).map(record => record.id)).toEqual(["mem_owner_opposed_classification"]);
+        expect(readCanonicalGeneration(f.root)).toBe(1);
+        expect(listCandidates(f.root)[0]!.status).toBe("new");
+      } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+    });
+  }
+
+  test("classification edit during second assessment is held by the governed apply boundary", async () => {
+    const f = setup();
+    try {
+      seedCandidate(f);
+      ownerWrite(f, "mem_owner_unrelated_classification",
+        "The cobalt maintenance schedule is reviewed weekly.", false);
+      let calls = 0;
+      const adapter: SemanticAdapter = {
+        assess: async () => {
+          calls++;
+          if (calls === 2) {
+            replaceCandidates(f.root, listCandidates(f.root).map(candidate =>
+              ({ ...candidate, tags: ["unrelated-topic"] })));
+          }
+          return proposal();
+        },
+      };
+      const result = await promoteSemanticTurnAutomatically(options(f, adapter));
+      expect(calls).toBe(2);
+      expect(result.applied_ops).toBe(0);
+      expect(result.status).toBe("held");
+      expect(loadActiveRecords(f.root).map(record => record.id)).toEqual(["mem_owner_unrelated_classification"]);
+      expect(readCanonicalGeneration(f.root)).toBe(1);
+      expect(listCandidates(f.root)[0]!.status).toBe("new");
     } finally { rmSync(f.tmp, { recursive: true, force: true }); }
   });
 
