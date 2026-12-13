@@ -30,3 +30,7 @@ PR #52 final SDK qualification is recorded as scoped ACCEPT at the unchanged exa
 ## Next checkpoint: explicit evaluation run governance
 
 PR #53 is independently scoped ACCEPT at unchanged HEAD 5bc823fc1935b5a7e260f0e8426f157caf116554. The next stacked branch adds a separate public/synthetic benchmark runner with exact corpus/manifest approval, bounded local attempt/byte/estimated-cost reservation, restricted one-shot ledger, explicit child environment and sanitized results. See [run contract](r4-semantic-run.md). This does not gate the old experimental paths or enforce actual provider billing/destination; independent operator/provider controls and real-model authorization remain necessary. Production capture coverage, conflict intelligence and retry remain pending.
+
+## Mixed-turn review accrual checkpoint
+
+PR #54 is independently scoped ACCEPT at 9759d9711a2945534263b0656cba5a07f00a6590. This descendant implements mixed-turn project review candidates with source-v2 proof, distinct review evidence IDs, a persisted-turn automatic hold and separate scorer coverage metrics. See [mixed accrual](r4-semantic-mixed-accrual.md). Global and ambiguous propositions, actual semantic evaluation, cross-key conflict handling, durable retry and release remain pending.

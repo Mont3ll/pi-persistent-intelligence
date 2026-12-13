@@ -58,11 +58,12 @@ export async function promoteSemanticTurnAutomatically(
 
   const first = await proposeSemanticCapturePlan(original, projectId, adapter);
   const firstEntry = first.entries[0];
-  if (first.outcome !== "proposed" || first.entries.length !== 1
-    || firstEntry?.route !== "durable_candidate"
-    || firstEntry.projectId !== projectId) return held("semantic_abstained");
-
+  if (first.outcome !== "proposed") return held("semantic_abstained");
+  // Accrue supervised project propositions before the unchanged single-entry
+  // auto gate. Mixed assessments never issue a permit or canonical operation.
   const materialized = materializeSemanticCaptureCandidates(root, original, first, projectId, now);
+  if (first.entries.length !== 1 || firstEntry?.route !== "durable_candidate"
+    || firstEntry.projectId !== projectId) return held("semantic_review_required", materialized.created);
   if (materialized.rejected || materialized.created + materialized.already_present !== 1)
     return held("semantic_candidate_not_materialized");
   const created = materialized.created;
@@ -108,8 +109,13 @@ export async function promoteSemanticTurnAutomatically(
   // No model-provided operation or persisted eligibility field is trusted.
   const second = await proposeSemanticCapturePlan(original, projectId, adapter);
   if (second.outcome !== "proposed" || second.entries.length !== 1
-    || JSON.stringify(first.entries) !== JSON.stringify(second.entries))
-    return held("fresh_semantic_review_disagreed", created);
+    || JSON.stringify(first.entries) !== JSON.stringify(second.entries)) {
+    // A fresh mixed assessment cannot authorize the old proposal. Retain
+    // eligible review spans and its turn fence instead of dropping them.
+    const extra = second.outcome === "proposed" && second.entries.length > 1
+      ? materializeSemanticCaptureCandidates(root, original, second, projectId, now).created : 0;
+    return held("fresh_semantic_review_disagreed", created + extra);
+  }
   if (readCanonicalGeneration(root) !== proposalGeneration)
     return held("canonical_generation_changed_after_proposal", created);
   if (!semanticAutoCurrentStateAllowsNewAdd(root, candidate))

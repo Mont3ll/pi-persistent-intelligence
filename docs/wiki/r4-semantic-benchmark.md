@@ -25,3 +25,7 @@ Freeze independent holdout labels, source grouping, provider/model/config, cost/
 ## Checked-in synthetic development corpus
 
 `eval/r4-semantic/development.jsonl` is a public synthetic, source-agent-labelled development fixture, not independently adjudicated or blind. It contains 20 cases, covering durable project/global rules, mixed/late instructions, quotation/reporting, bounded and unknown duration, opt-out, unrelated text, Unicode and multiple clauses. Related examples have explicit groups. Its ideal-response and no-response tests exercise scoring arithmetic, not model quality. Do not use this fixture to claim holdout accuracy; private or independently labelled holdout material must be kept separate.
+
+## Mixed-turn supervised accrual metrics
+
+The narrow `goldCandidateRoutes` and `currentPolicyCandidateCoverage` metrics retain their original single-proposition meaning for comparison with PR #53. The later mixed-turn checkpoint adds `goldMixedReviewRoutes`, `predictedMixedReviewRoutes`, `correctMixedReviewRoutes`, unsupported/missed mixed routes, and `currentPolicyAllCandidateCoverage` (narrow plus mixed review). These score planner routes, not actual persistence, automatic promotion or model accuracy. See [mixed-turn accrual](r4-semantic-mixed-accrual.md).

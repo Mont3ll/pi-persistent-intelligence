@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { CaptureCandidate, EvidenceRecord, MemoryPatch, PatchOp } from "./types";
 import type { OriginalTurn } from "./semantic-assessment";
 import type { SemanticCapturePlan } from "./semantic-capture-plan";
+import { isSemanticReviewEvidenceId } from "./semantic-source-binding";
 
 /**
  * Single-invocation, in-memory authorization for the narrowly vetted R4
@@ -71,6 +72,8 @@ export function issueSemanticAutoPermit(input: {
     || candidate.capture_source.session_id !== original.sessionId
     || candidate.capture_source.turn_id !== original.turnId
     || candidate.capture_source.original_message_sha256 !== hash
+    || isSemanticReviewEvidenceId(evidence.id)
+    || evidence.notes !== "capture_evidence_semantic_v1"
     || evidence.source_session_id !== original.sessionId
     || evidence.source_turn_id !== original.turnId
     || evidence.source_message_sha256 !== hash

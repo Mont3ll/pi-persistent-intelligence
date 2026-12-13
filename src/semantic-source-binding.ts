@@ -31,6 +31,28 @@ export function semanticEvidenceId(
     .digest("hex").slice(0, 24);
 }
 
+/** Separate content-derived review evidence identity; candidate identity
+ * stays unchanged so replay cannot duplicate a source span. */
+export function semanticReviewEvidenceId(candidateId: string, hash: string, start: number, end: number): string {
+  return "ev_sem_review_" + createHash("sha256")
+    .update(JSON.stringify(["mixed-review-v1", candidateId, hash, start, end]))
+    .digest("hex").slice(0, 24);
+}
+export const isSemanticReviewEvidenceId = (id: string): boolean => id.startsWith("ev_sem_review_");
+export const semanticEvidenceNote = (id: string): string =>
+  isSemanticReviewEvidenceId(id) ? "capture_evidence_semantic_review_v1" : "capture_evidence_semantic_v1";
+
+/** Hold later subset assessments when review evidence exists for the same
+ * original turn. Not a defense against arbitrary store deletion/rewrite. */
+export function semanticTurnHasReviewEvidence(
+  evidence: readonly EvidenceRecord[], sessionId: string, turnId: string, hash: string,
+): boolean {
+  return evidence.some(ev =>
+    (isSemanticReviewEvidenceId(ev.id) || ev.notes === "capture_evidence_semantic_review_v1")
+    && ev.source_session_id === sessionId && ev.source_turn_id === turnId
+    && ev.source_message_sha256 === hash);
+}
+
 /**
  * A curator proposal is intentionally allowed to add the target memory ID to
  * related_memory_ids. Every OTHER evidence field must match its independently
@@ -97,7 +119,7 @@ export function semanticProposalSourceBindingMatches(
     source.session_id, source.turn_id, source.original_message_sha256,
     source.proposition_start, source.proposition_end, target.project,
   );
-  const expectedEvidenceId = semanticEvidenceId(
+  const expectedEvidenceId = (isSemanticReviewEvidenceId(evidence.id) ? semanticReviewEvidenceId : semanticEvidenceId)(
     expectedCandidateId, source.original_message_sha256,
     source.proposition_start, source.proposition_end,
   );
@@ -126,7 +148,7 @@ export function semanticProposalSourceBindingMatches(
     || !evidence.tags?.includes("semantic-capture")
     || !evidence.tags?.includes("source-span-v2")
     || evidence.source_kind !== "conversation"
-    || evidence.notes !== "capture_evidence_semantic_v1"
+    || evidence.notes !== semanticEvidenceNote(expectedEvidenceId)
     || evidence.polarity !== "supports"
     || op.op !== "add"
     || !op.record || op.record.statement !== candidate.text
