@@ -46,7 +46,7 @@ function setup() {
   ].join("\n"));
   const trustedTranscriptOptions = { trustedSessionDirs: [sessions] };
   let calls = 0;
-  const run = (propositions = ps) => promoteSemanticTurnAutomatically({
+  const run = (propositions = ps.filter(p => p.scope !== "global")) => promoteSemanticTurnAutomatically({
     root, original, projectId, now, trustedTranscriptOptions,
     adapter: { assess: async req => { calls++; return { version: 1, sourceHash: req.source.hash, outcome: "proposed", propositions }; } },
   });
@@ -55,7 +55,7 @@ function setup() {
 }
 
 describe("R4 mixed project proposition accrual without automatic authority", () => {
-  test("mixed turn retains two exact late propositions, excludes temporary/global/quoted, and replay is idempotent", async () => {
+  test("mixed project fixture retains two late propositions, excludes temporary/quoted, and replay is idempotent", async () => {
     const f = setup();
     try {
       const result = await f.run();

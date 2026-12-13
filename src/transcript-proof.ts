@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { semanticCandidateId, semanticEvidenceId, semanticReviewEvidenceId, isSemanticReviewEvidenceId, semanticEvidenceNote } from "./semantic-source-binding";
+import { deriveSemanticSourceIdentity, semanticEvidenceNote } from "./semantic-source-binding";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
@@ -206,17 +206,11 @@ function validSource(candidate: CaptureCandidate, evidence: EvidenceRecord): boo
   // Changing the current source A metadata to identical-text turn B must
   // invalidate the claim even before a curator patch is considered.
   if (source.version === 2) {
-    const scope = candidate.scope_targets?.length === 1 ? candidate.scope_targets[0] : undefined;
-    if (scope?.type !== "project" || !scope.project) return false;
-    const expectedCandidate = semanticCandidateId(
-      source.session_id, source.turn_id, source.original_message_sha256,
-      source.proposition_start, source.proposition_end, scope.project,
-    );
-    const expectedEvidence = (isSemanticReviewEvidenceId(evidence.id) ? semanticReviewEvidenceId : semanticEvidenceId)(
-      expectedCandidate, source.original_message_sha256,
-      source.proposition_start, source.proposition_end,
-    );
-    if (candidate.id !== expectedCandidate || evidence.id !== expectedEvidence) return false;
+    const identity = deriveSemanticSourceIdentity(candidate, evidence);
+    if (!identity || candidate.id !== identity.candidateId || evidence.id !== identity.evidenceId
+      || (identity.global && (evidence.scope_level !== "global" || evidence.scope_ref !== undefined
+        || evidence.durability_signal !== "user_global" || candidate.resource_id !== undefined
+        || candidate.profile_id !== undefined))) return false;
   }
   return candidate.status === "new"
     && candidate.evidence_refs.length === 1
@@ -320,7 +314,9 @@ export function verifyCandidateTranscriptSource(
   const source = candidate.capture_source!;
   if (source.identity_quality !== "observed_session_id") return held("unresolved_source_identity");
   const target = candidate.scope_targets?.length === 1 ? candidate.scope_targets[0] : undefined;
-  if (target?.type !== "project" || !target.project) return held("invalid_source_metadata");
+  const origin = source.version === 2 && target?.type === "global"
+    ? source.global_origin_project_id : target?.type === "project" ? target.project : undefined;
+  if (!origin) return held("invalid_source_metadata");
 
   try {
     const roots = trustedRealRoots(options);
@@ -338,7 +334,7 @@ export function verifyCandidateTranscriptSource(
     if (!transcript) return held("invalid_transcript");
     // Project identity must be derived independently from the trusted Pi
     // session header, not from the candidate's proposed target alone.
-    if (resolveProjectIdentity(resolve(transcript.cwd)).project_id !== target.project) return held("scope_mismatch");
+    if (resolveProjectIdentity(resolve(transcript.cwd)).project_id !== origin) return held("scope_mismatch");
     // v2 binds BOTH message contents and original turn ID. Two distinct
     // user turns may legitimately repeat the same instruction; reject only
     // ambiguous matches for the *specified* ID/hash pair. v1 retains the

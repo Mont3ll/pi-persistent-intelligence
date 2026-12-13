@@ -29,3 +29,7 @@ Freeze independent holdout labels, source grouping, provider/model/config, cost/
 ## Mixed-turn supervised accrual metrics
 
 The narrow `goldCandidateRoutes` and `currentPolicyCandidateCoverage` metrics retain their original single-proposition meaning for comparison with PR #53. The later mixed-turn checkpoint adds `goldMixedReviewRoutes`, `predictedMixedReviewRoutes`, `correctMixedReviewRoutes`, unsupported/missed mixed routes, and `currentPolicyAllCandidateCoverage` (narrow plus mixed review). These score planner routes, not actual persistence, automatic promotion or model accuracy. See [mixed-turn accrual](r4-semantic-mixed-accrual.md).
+
+## Global supervised route metrics
+
+The global review checkpoint adds gold/predicted/correct/unsupported/missed global-review routes and globalReviewRouteRecall. Combined candidate coverage now includes narrow project, mixed project and global review routes. Earlier 4/11 and 8/11 development-fixture snapshots remain historical; the current ideal planner count is 11/11. None of these are actual automatic promotion or real-model success rates.

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { semanticRequest, validateSemanticProposal, type OriginalTurn, type SemanticProposition } from "./semantic-assessment";
-import { planSemanticCapture, isMixedSemanticReviewCandidate } from "./semantic-capture-plan";
+import { planSemanticCapture, isMixedSemanticReviewCandidate, isGlobalSemanticReviewCandidate } from "./semantic-capture-plan";
 
 type Partition = "development" | "holdout";
 type Gold = { id: string; group: string; partition: Partition; original: OriginalTurn; expected: readonly SemanticProposition[] };
@@ -109,6 +109,8 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
     usefulOutsideCurrentCandidateRoute: 0,
     goldMixedReviewRoutes: 0, predictedMixedReviewRoutes: 0, correctMixedReviewRoutes: 0,
     unsupportedMixedReviewRoutes: 0, missedMixedReviewRoutes: 0, usefulOutsideAllCandidateRoutes: 0,
+    goldGlobalReviewRoutes: 0, predictedGlobalReviewRoutes: 0, correctGlobalReviewRoutes: 0,
+    unsupportedGlobalReviewRoutes: 0, missedGlobalReviewRoutes: 0,
   };
   const labelCorrect = { disposition: 0, endorsement: 0, duration: 0, scope: 0 };
   const labelConfusion: Record<string, number> = {};
@@ -174,6 +176,14 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
       if (expectedReviewRoutes.some(g => g.start === entry.start && g.end === entry.end)) counts.correctMixedReviewRoutes++;
       else counts.unsupportedMixedReviewRoutes++;
     }
+    const expectedGlobal = expectedPlan.entries.filter(e => isGlobalSemanticReviewCandidate(expectedPlan, e));
+    const actualGlobal = actualPlan.entries.filter(e => isGlobalSemanticReviewCandidate(actualPlan, e));
+    counts.goldGlobalReviewRoutes += expectedGlobal.length;
+    counts.predictedGlobalReviewRoutes += actualGlobal.length;
+    for (const entry of actualGlobal) {
+      if (expectedGlobal.some(g => g.start === entry.start && g.end === entry.end)) counts.correctGlobalReviewRoutes++;
+      else counts.unsupportedGlobalReviewRoutes++;
+    }
     counts.goldCandidateRoutes += expectedRoutes.length;
     counts.predictedCandidateRoutes += actualRoutes.length;
     for (const entry of expectedPlan.entries) bump(goldRouteCounts, entry.route);
@@ -187,7 +197,8 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
   counts.missedCandidateRoutes = counts.goldCandidateRoutes - counts.correctCandidateRoutes;
   counts.usefulOutsideCurrentCandidateRoute = counts.expectedUseful - counts.goldCandidateRoutes;
   counts.missedMixedReviewRoutes = counts.goldMixedReviewRoutes - counts.correctMixedReviewRoutes;
-  counts.usefulOutsideAllCandidateRoutes = counts.expectedUseful - counts.goldCandidateRoutes - counts.goldMixedReviewRoutes;
+  counts.missedGlobalReviewRoutes = counts.goldGlobalReviewRoutes - counts.correctGlobalReviewRoutes;
+  counts.usefulOutsideAllCandidateRoutes = counts.expectedUseful - counts.goldCandidateRoutes - counts.goldMixedReviewRoutes - counts.goldGlobalReviewRoutes;
   return {
     schema: "r4-proposition-score-v1", partition,
     goldSha256: sha(goldRaw), predictionSha256: sha(predictionRaw),
@@ -201,7 +212,8 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
       usefulRecall: fraction(counts.correctUseful, counts.expectedUseful),
       candidateRouteRecall: fraction(counts.correctCandidateRoutes, counts.goldCandidateRoutes),
       currentPolicyCandidateCoverage: fraction(counts.goldCandidateRoutes, counts.expectedUseful),
-      currentPolicyAllCandidateCoverage: fraction(counts.goldCandidateRoutes + counts.goldMixedReviewRoutes, counts.expectedUseful),
+      currentPolicyAllCandidateCoverage: fraction(counts.goldCandidateRoutes + counts.goldMixedReviewRoutes + counts.goldGlobalReviewRoutes, counts.expectedUseful),
+      globalReviewRouteRecall: fraction(counts.correctGlobalReviewRoutes, counts.goldGlobalReviewRoutes),
       mixedReviewRouteRecall: fraction(counts.correctMixedReviewRoutes, counts.goldMixedReviewRoutes),
     },
   };

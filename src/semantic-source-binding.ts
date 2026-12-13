@@ -31,6 +31,34 @@ export function semanticEvidenceId(
     .digest("hex").slice(0, 24);
 }
 
+/** Global review identity binds both the destination scope and the independently
+ * verifiable launch project. Never reuse the project candidate namespace. */
+export function semanticGlobalCandidateId(sessionId: string, turnId: string, hash: string,
+  start: number, end: number, originProjectId: string): string {
+  return "cap_sem_global_" + createHash("sha256")
+    .update(JSON.stringify(["global-review-v1", sessionId, turnId, hash, start, end, originProjectId]))
+    .digest("hex").slice(0, 24);
+}
+
+/** Shared scope/identity derivation for proof and proposal binding. */
+export function deriveSemanticSourceIdentity(candidate: CaptureCandidate, evidence: EvidenceRecord) {
+  const source = candidate.capture_source;
+  const target = candidate.scope_targets?.length === 1 ? candidate.scope_targets[0] : undefined;
+  if (source?.version !== 2 || !target) return null;
+  const global = target.type === "global";
+  const origin = global ? source.global_origin_project_id : target.project;
+  if (!origin || (global
+    ? target.project !== undefined || target.domain !== undefined || !isSemanticReviewEvidenceId(evidence.id)
+    : target.type !== "project" || source.global_origin_project_id !== undefined
+      || candidate.id.startsWith("cap_sem_global_"))) return null;
+  const candidateId = (global ? semanticGlobalCandidateId : semanticCandidateId)(
+    source.session_id, source.turn_id, source.original_message_sha256,
+    source.proposition_start, source.proposition_end, origin);
+  const evidenceId = (isSemanticReviewEvidenceId(evidence.id) ? semanticReviewEvidenceId : semanticEvidenceId)(
+    candidateId, source.original_message_sha256, source.proposition_start, source.proposition_end);
+  return { candidateId, evidenceId, origin, global };
+}
+
 /** Separate content-derived review evidence identity; candidate identity
  * stays unchanged so replay cannot duplicate a source span. */
 export function semanticReviewEvidenceId(candidateId: string, hash: string, start: number, end: number): string {
@@ -112,17 +140,9 @@ export function semanticProposalSourceBindingMatches(
     || source.proposition_end - source.proposition_start !== candidate.text.length
     || candidate.text.length > 300) return false;
 
-  const target = candidate.scope_targets?.length === 1 ? candidate.scope_targets[0] : undefined;
-  if (!target || target.type !== "project" || !target.project) return false;
-
-  const expectedCandidateId = semanticCandidateId(
-    source.session_id, source.turn_id, source.original_message_sha256,
-    source.proposition_start, source.proposition_end, target.project,
-  );
-  const expectedEvidenceId = (isSemanticReviewEvidenceId(evidence.id) ? semanticReviewEvidenceId : semanticEvidenceId)(
-    expectedCandidateId, source.original_message_sha256,
-    source.proposition_start, source.proposition_end,
-  );
+  const identity = deriveSemanticSourceIdentity(candidate, evidence);
+  if (!identity) return false;
+  const { candidateId: expectedCandidateId, evidenceId: expectedEvidenceId, global, origin } = identity;
   const expectedRef = `session:${source.session_id}:turn:${source.turn_id}`;
 
   if (candidate.id !== expectedCandidateId || op.candidate_id !== expectedCandidateId
@@ -141,8 +161,11 @@ export function semanticProposalSourceBindingMatches(
     || candidate.source.type !== "direct_user_instruction"
     || evidence.redaction_status !== "none"
     || evidence.source_summary !== candidate.text
-    || evidence.scope_level !== "project"
-    || evidence.scope_ref !== target.project
+    || evidence.scope_level !== (global ? "global" : "project")
+    || evidence.scope_ref !== (global ? undefined : origin)
+    || (global && (evidence.durability_signal !== "user_global"
+      || candidate.resource_id !== undefined || candidate.profile_id !== undefined
+      || candidate.promotion_eligibility !== "review_only"))
     || evidence.resource_id !== (candidate.resource_id ?? "curation")
     || evidence.profile_id !== (candidate.profile_id ?? "legacy-default")
     || !evidence.tags?.includes("semantic-capture")
@@ -152,8 +175,11 @@ export function semanticProposalSourceBindingMatches(
     || evidence.polarity !== "supports"
     || op.op !== "add"
     || !op.record || op.record.statement !== candidate.text
-    || op.record.scope.type !== "project"
-    || op.record.scope.project !== target.project
+    || op.record.scope.type !== (global ? "global" : "project")
+    || op.record.scope.project !== (global ? undefined : origin)
+    || (global && (op.record.scope.domains !== undefined || op.record.layer !== "L2"
+      || op.record.id !== candidate.id.replace(/^cap_/, "mem_")
+      || op.record.resource_id !== undefined || op.record.profile_id !== undefined))
     || op.record.evidence.length === 0
     || !op.record.evidence.every(ref => ref.ref === expectedEvidenceId)) return false;
 

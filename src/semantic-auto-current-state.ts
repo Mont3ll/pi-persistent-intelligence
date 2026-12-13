@@ -4,6 +4,7 @@ import { isSemanticReviewEvidenceId, semanticTurnHasReviewEvidence } from "./sem
 import { matchCandidateToRecords } from "./matching";
 import { verifyCandidate } from "./verifier";
 import { getCandidateMemoryKey } from "./memory-key";
+import { hasSemanticOverlapHold } from "./semantic-conflict-screen";
 import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION } from "./semantic-capture-plan";
 import type { CaptureCandidate } from "./types";
 
@@ -21,7 +22,9 @@ export function semanticAutoCurrentStateAllowsNewAdd(
   candidate: CaptureCandidate,
 ): boolean {
   if (candidate.status !== "new" || candidate.worth_decision !== "candidate"
+    || candidate.id.startsWith("cap_sem_global_")
     || candidate.capture_source?.version !== 2
+    || candidate.capture_source.global_origin_project_id !== undefined
     || candidate.promotion_eligibility !== "review_only"
     || candidate.poisoning_risk === "high"
     || candidate.scope_targets?.length !== 1
@@ -50,6 +53,9 @@ export function semanticAutoCurrentStateAllowsNewAdd(
     || candidate.resource_id !== undefined) return false;
 
   const active = loadActiveRecords(root);
+  // Negative-only shortlist independent of persisted keys, tags and rule
+  // types. An overlapping active project/global rule requires review.
+  if (hasSemanticOverlapHold(candidate, active)) return false;
   // Stored match metadata and an attacker-supplied normalized_key are not
   // authorization. Re-derive the key and matching state from the authenticated
   // proposition and the currently active canonical records.

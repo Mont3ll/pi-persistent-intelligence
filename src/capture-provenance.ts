@@ -35,6 +35,8 @@ export interface SemanticCaptureSourceAttribution {
   persisted_excerpt_character_count: number;
   proposition_start: number;
   proposition_end: number;
+  /** Required for global review sources; independently checked against session header. */
+  global_origin_project_id?: string;
 }
 
 export function buildSemanticCaptureSourceAttribution(

@@ -6,7 +6,7 @@ import { readCanonicalGeneration } from "./governance-generation";
 import { listCandidates } from "./inbox";
 import { applyPatch } from "./patch";
 import { materializeSemanticCaptureCandidates } from "./semantic-capture-materialize";
-import { proposeSemanticCapturePlan } from "./semantic-capture-plan";
+import { proposeSemanticCapturePlan, isGlobalSemanticReviewCandidate } from "./semantic-capture-plan";
 import { semanticCandidateId } from "./semantic-source-binding";
 import { issueSemanticAutoPermit } from "./semantic-auto-permit";
 import { semanticAutoCurrentStateAllowsNewAdd } from "./semantic-auto-current-state";
@@ -112,7 +112,8 @@ export async function promoteSemanticTurnAutomatically(
     || JSON.stringify(first.entries) !== JSON.stringify(second.entries)) {
     // A fresh mixed assessment cannot authorize the old proposal. Retain
     // eligible review spans and its turn fence instead of dropping them.
-    const extra = second.outcome === "proposed" && second.entries.length > 1
+    const extra = second.outcome === "proposed" && (second.entries.length > 1
+      || second.entries.some(entry => isGlobalSemanticReviewCandidate(second, entry)))
       ? materializeSemanticCaptureCandidates(root, original, second, projectId, now).created : 0;
     return held("fresh_semantic_review_disagreed", created + extra);
   }
