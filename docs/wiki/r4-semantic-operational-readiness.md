@@ -34,3 +34,7 @@ PR #53 is independently scoped ACCEPT at unchanged HEAD 5bc823fc1935b5a7e260f0e8
 ## Mixed-turn review accrual checkpoint
 
 PR #54 is independently scoped ACCEPT at 9759d9711a2945534263b0656cba5a07f00a6590. This descendant implements mixed-turn project review candidates with source-v2 proof, distinct review evidence IDs, a persisted-turn automatic hold and separate scorer coverage metrics. See [mixed accrual](r4-semantic-mixed-accrual.md). Global and ambiguous propositions, actual semantic evaluation, cross-key conflict handling, durable retry and release remain pending.
+
+## Global review accrual and bounded overlap checkpoint
+
+PR #55 is independently scoped ACCEPT at 838a4f5e9d909ead42ad0ca5f4a942808224131c. The next branch adds global review accrual, origin-project transcript binding, scope drift holds, and a negative-only statement-overlap screen across same-project and global canonical rules. See [global accrual](r4-semantic-global-accrual.md). General semantic contradiction analysis, actual model qualification, production inference authorization, durable retry and historical inbox recovery remain pending.

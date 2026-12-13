@@ -89,6 +89,7 @@ function seedCandidate(f: ReturnType<typeof setup>) {
 function ownerWrite(
   f: ReturnType<typeof setup>, id: string, statement: string,
   sameKey = true,
+  scope?: MemoryRecord["scope"],
 ) {
   const draft = curateInbox(f.root, {
     now, mode: "supervised", minEvidenceCount: 1,
@@ -98,6 +99,7 @@ function ownerWrite(
   if (!template) throw new Error("curator template not available");
   const record: MemoryRecord = {
     ...template, id, statement,
+    ...(scope ? { scope } : {}),
     // Match the candidate's canonical identity while changing its instruction.
     normalized_key: sameKey ? template.normalized_key : `independent-owner-topic:${id}`,
     evidence: [{ type: "manual", ref: `owner:${id}`, note: "Independent approved owner rule" }],
@@ -119,6 +121,41 @@ function ownerWrite(
 }
 
 describe("R4 semantic auto conflict and proposal generation fencing", () => {
+  test("different-key global owner rule on overlapping topic holds automatic project add", async () => {
+    const f = setup();
+    try {
+      seedCandidate(f);
+      ownerWrite(f, "mem_owner_global", "Across projects, never run the lapis integrity audit.", false, { type: "global" });
+      const before = readCanonicalGeneration(f.root);
+      const result = await promoteSemanticTurnAutomatically(options(f));
+      expect(result.applied_ops).toBe(0);
+      expect(loadActiveRecords(f.root).map(r => r.id)).toEqual(["mem_owner_global"]);
+      expect(readCanonicalGeneration(f.root)).toBe(before);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("different-key project owner rule on overlapping topic holds automatic add", async () => {
+    const f = setup();
+    try {
+      seedCandidate(f);
+      ownerWrite(f, "mem_owner_cross_key", "Do not run the lapis integrity audit.", false);
+      const before = readCanonicalGeneration(f.root);
+      expect((await promoteSemanticTurnAutomatically(options(f))).applied_ops).toBe(0);
+      expect(loadActiveRecords(f.root).map(r => r.id)).toEqual(["mem_owner_cross_key"]);
+      expect(readCanonicalGeneration(f.root)).toBe(before);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("unrelated global owner record does not prevent genuine narrow automatic add", async () => {
+    const f = setup();
+    try {
+      seedCandidate(f);
+      ownerWrite(f, "mem_owner_unrelated_global", "I prefer concise headings in written documentation.", false, { type: "global" });
+      const before = readCanonicalGeneration(f.root);
+      const result = await promoteSemanticTurnAutomatically(options(f));
+      expect(result.applied_ops).toBe(1);
+      expect(readCanonicalGeneration(f.root)).toBe(before + 1);
+      expect(loadActiveRecords(f.root)).toHaveLength(2);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
   test("two actual same-key owner rules create an explicit ambiguous curator hold", async () => {
     const f = setup();
     try {
