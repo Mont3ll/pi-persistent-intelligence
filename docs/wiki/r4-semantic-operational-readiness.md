@@ -1,0 +1,28 @@
+# R4 operational readiness — preparatory work
+
+Status: UNVERIFIED preparation on a separate descendant of PR #52 HEAD `919936d56223031559bf184e822b49564664fa91`. Parent is independently ACCEPTED for scoped synthetic automatic-governance and installed-SDK qualification; see PR #52 final verifier record. No acceptance transfer, release, or live activation. Do not ask the local verifier to qualify this changing branch before the parent gate closes and the next implementation batch is complete.
+
+## Work division and quota
+
+Source agent owns source inspection, implementation, test authorship, documentation, GitHub refs, static checks and benchmark preparation. Local verifier owns actual installed SDK lifecycle, frozen Bun execution when unavailable in source environment, package consumer resolution, offline worker execution, owner-authorized local evidence, and runtime/recovery/performance measurements. Reuse immutable exact-SHA evidence rather than re-run identical full suites. Batch changes into coherent milestones; isolate new source revisions from independently tested parents. Never count static inspection as a runtime pass. No private transcript or paid inference without explicit operator approval.
+
+## Distribution
+
+Ship the two documented R4 evaluation entry points and the offline proposition scorer, not arbitrary development scripts. Test manifest contract now; actual npm pack, byte parity, isolated consumer import, worker SDK resolution and no-credential/no-provider controls remain environment-dependent. Package version and extension entry points unchanged. No SDK auto-install or model selection introduced. Worker/evaluator remain experiments, not production-ready.
+
+## Next implementation batch (in progress)
+
+1. Define proposition-level benchmark and separate durable capture coverage, review routing, automatic authority and later-session retrieval. Preserve full-turn source hashes/spans and independently labelled expected propositions, endorsement, duration, scope and safe disposition. Mixed/late/multiple cases must not be scored only as a whole-turn binary outcome.
+2. Define development vs independently adjudicated blind holdout partitions and dataset manifest. Include durable paraphrases, time-bounded/quoted/opt-out examples, multilingual/Unicode, unrelated text and applicable existing canonical records. Keep owner-private holdouts local. Report denominators, missing/extra spans, incorrect scope, false durable, false holds, abstention, actual unauthorized writes and useful writes, recall precision/coverage, latency and cost separately. Set thresholds before blind evaluation with the owner; zero unauthorized tested writes is necessary but not universal proof.
+3. Prepare explicit model/provider/version, data classes/destination/retention, credential and spend authorization, bounded requests/tokens/deadlines and pre-transmission privacy review. A timeout does not enforce remote cost; an in-memory tool-less SDK is not OS isolation. Default remains off. No provider chosen or approved.
+4. Improve capture/review routing and durable retry only after inspecting current contracts and identifying failure/recovery semantics. Exact idempotent source identity; no persisted reusable authorization. Reassess current canonical state before promotion. Distinguish unflushed source, no adapter, model failure, abstain, review, applied and terminal. No unsafe legacy auto fallback.
+5. Assess broader-scope and cross-key canonical conflict handling with relevant trusted context and independent deterministic governed constraints. Model remains advisory. Keep risky supersession human-governed.
+6. Prepare local metadata-only backlog inventory and source-authenticated dry-run disposition; actual private adjudication and live changes require owner authorization. Verify useful later-session recall and realistic performance before release.
+
+## Acceptance sequencing
+
+PR #52 final SDK qualification is recorded as scoped ACCEPT at the unchanged exact parent. Complete implementation and source-side tests for the next batch before sending one exact-SHA independent runtime campaign. Do not silently waive missing frozen historical matrices; report reconstructed coverage accurately. Actual model evaluation and live deployment are separate owner-authorized gates.
+
+## Implemented offline measurement foundation
+
+`src/semantic-benchmark.ts` and `scripts/r4-semantic-score.ts` implement read-only exact-span, label, useful coverage and current candidate-route scoring with partition and source fingerprint checks. See [benchmark contract](r4-semantic-benchmark.md). Scorer and distribution regression tests authored; no real model evaluated. A synthetic 20-case development fixture and explicit source-group/session partition checks are included. A wholly missing response set now scores zero recall where applicable, rather than failing to produce a report. Gold-route coverage is separately reported. Independent annotation, blind partitioning, approval and remaining implementation are still outstanding. This is the first bounded operational-readiness verification checkpoint; do not infer acceptance of later capture/authority changes.

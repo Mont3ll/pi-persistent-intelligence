@@ -59,3 +59,7 @@ Compare the same adjudicated labelled examples across (A) deterministic baseline
 ## Other pending work
 
 Do not merge or publish the preserved `0.17.5-rc.1` without operator signoff. Keep source-aware live promotion OFF. Historical inbox reconciliation, TUI, retrieval reliability and GitHub Actions billing remediation remain separate, tracked in issues #45, #46 and #44. The decision-model alternative is preserved in `docs/wiki/r4-semantic-assessment-decision.md`.
+
+## Installed-package evaluation entry points (operational readiness preparation)
+
+The two explicit evaluation scripts are included in the package allowlist on the preparatory operational-readiness branch. They are opt-in entry points, not new default lifecycle hooks. When invoking from an installed package, use the actual package directory (or absolute script paths), not a repository-relative path from an unrelated working directory. The worker dynamically imports `@earendil-works/pi-coding-agent`; a compatible SDK must be resolvable from the worker's installed module location. The extension's existing peer contract does not install that optional SDK automatically. Clean-consumer resolution and actual worker execution on supported SDK versions must be verified before release. The existing evaluator reports narrow whole-turn disposition metrics; it does not measure complete multi-proposition capture or canonical conflict decisions. No provider, dataset transmission or spend is authorized by this packaging change. See [operational readiness](r4-semantic-operational-readiness.md).
