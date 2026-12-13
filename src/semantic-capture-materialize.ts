@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
-import { semanticCandidateId, semanticEvidenceId } from "./semantic-source-binding";
+import { semanticCandidateId, semanticEvidenceId, semanticReviewEvidenceId, semanticEvidenceNote, semanticTurnHasReviewEvidence } from "./semantic-source-binding";
 import { buildSemanticCaptureSourceAttribution } from "./capture-provenance";
-import { appendEvidenceRecordIfMissing } from "./evidence";
+import { appendEvidenceRecordIfMissing, readEvidenceRecords } from "./evidence";
 import { appendOrReinforceCandidate, normalizedPreferenceKey } from "./capture-recurrence";
 import { listCandidates } from "./inbox";
 import { scoreMemoryWorth } from "./memory-worth";
 import { scanSecrets, shouldBlockPersistence } from "./secret-scanner";
 import { buildCandidateTrustMetadata } from "./trust";
 import type { OriginalTurn } from "./semantic-assessment";
-import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION, type SemanticCapturePlan } from "./semantic-capture-plan";
+import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION, isMixedSemanticReviewCandidate, type SemanticCapturePlan } from "./semantic-capture-plan";
 import type { CaptureCandidate } from "./types";
 
 export interface SemanticMaterializationSummary {
@@ -45,9 +45,17 @@ export function materializeSemanticCaptureCandidates(
     || shouldBlockPersistence(scanSecrets(original.text))) {
     return { ...result, rejected: plan.entries.length || 1 };
   }
+  const evidenceRows = readEvidenceRecords(root);
+  // Conservatively block recapture of a source turn with purged evidence.
+  if (evidenceRows.some(ev => ev.source_message_sha256 === fullHash
+    && ev.source_session_id === original.sessionId && ev.source_turn_id === original.turnId
+    && (ev.redaction_status === "deleted" || ev.redaction_status === "redacted")))
+    return { ...result, rejected: plan.entries.length || 1 };
+  const priorReview = semanticTurnHasReviewEvidence(evidenceRows, original.sessionId, original.turnId, fullHash);
   const current = new Set(listCandidates(root).map(candidate => candidate.id));
   for (const entry of plan.entries) {
-    if (entry.route !== "durable_candidate" || entry.automaticPromotionAuthorized
+    const mixedReview = isMixedSemanticReviewCandidate(plan, entry);
+    if ((!mixedReview && (plan.entries.length !== 1 || entry.route !== "durable_candidate")) || entry.automaticPromotionAuthorized
       || entry.projectId !== verifiedProjectId
       || entry.originalSourceSha256 !== fullHash
       || !Number.isSafeInteger(entry.start) || !Number.isSafeInteger(entry.end)
@@ -76,7 +84,9 @@ export function materializeSemanticCaptureCandidates(
     const capturedSource = buildSemanticCaptureSourceAttribution(
       original.sessionId, original.turnId, original.text, entry.start, entry.end);
     const sourceRef = `session:${original.sessionId}:turn:${original.turnId}`;
-    const evidenceId = semanticEvidenceId(id, fullHash, entry.start, entry.end);
+    const oldId = semanticEvidenceId(id, fullHash, entry.start, entry.end);
+    const reviewId = semanticReviewEvidenceId(id, fullHash, entry.start, entry.end);
+    const evidenceId = mixedReview || priorReview || evidenceRows.some(ev => ev.id === reviewId) ? reviewId : oldId;
     // The semantic evidence namespace cannot collide with a legacy source
     // summary from the same turn. Interrupted/retried capture reuses the
     // exact evidence record instead of appending duplicates.
@@ -91,8 +101,20 @@ export function materializeSemanticCaptureCandidates(
       durability_signal: "project", related_memory_ids: [],
       scope_level: "project", scope_ref: verifiedProjectId,
       tags: ["semantic-capture", "source-span-v2"],
-      notes: "capture_evidence_semantic_v1",
+      notes: semanticEvidenceNote(evidenceId),
     });
+    // A persisted ID alone is not proof of its row. Do not link corrupted
+    // or redacted evidence after an interrupted capture.
+    if (ev.redaction_status !== "none" || ev.source_summary !== entry.quote
+      || ev.source_session_id !== original.sessionId || ev.source_turn_id !== original.turnId
+      || ev.source_message_sha256 !== fullHash || ev.source_ref !== sourceRef
+      || ev.scope_level !== "project" || ev.scope_ref !== verifiedProjectId
+      || ev.source_identity_quality !== capturedSource.identity_quality
+      || ev.source_kind !== "conversation" || ev.trust_class !== "direct_user_instruction"
+      || ev.notes !== semanticEvidenceNote(evidenceId)) {
+      result.rejected++;
+      continue;
+    }
     const trust = buildCandidateTrustMetadata("direct_user_instruction", "project");
     const candidate: CaptureCandidate = {
       id, created_at: now,

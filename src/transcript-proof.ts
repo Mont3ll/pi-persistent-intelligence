@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { semanticCandidateId, semanticEvidenceId } from "./semantic-source-binding";
+import { semanticCandidateId, semanticEvidenceId, semanticReviewEvidenceId, isSemanticReviewEvidenceId, semanticEvidenceNote } from "./semantic-source-binding";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
@@ -212,7 +212,7 @@ function validSource(candidate: CaptureCandidate, evidence: EvidenceRecord): boo
       source.session_id, source.turn_id, source.original_message_sha256,
       source.proposition_start, source.proposition_end, scope.project,
     );
-    const expectedEvidence = semanticEvidenceId(
+    const expectedEvidence = (isSemanticReviewEvidenceId(evidence.id) ? semanticReviewEvidenceId : semanticEvidenceId)(
       expectedCandidate, source.original_message_sha256,
       source.proposition_start, source.proposition_end,
     );
@@ -227,7 +227,7 @@ function validSource(candidate: CaptureCandidate, evidence: EvidenceRecord): boo
     && (candidate.source.type === "direct_user_instruction"
       || candidate.source.type === "user_correction")
     && evidence.source_kind === "conversation"
-    && evidence.notes === (source.version === 2 ? "capture_evidence_semantic_v1" : "capture_evidence_v1")
+    && evidence.notes === (source.version === 2 ? semanticEvidenceNote(evidence.id) : "capture_evidence_v1")
     && evidence.source_ref === expectedRef
     && evidence.source_session_id === source.session_id
     && evidence.source_turn_id === source.turn_id

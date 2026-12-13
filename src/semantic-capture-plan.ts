@@ -49,6 +49,17 @@ export interface SemanticCapturePlan {
   readonly automaticPromotionAuthorized: false;
 }
 
+/** Accrual is weaker than automatic eligibility. Keep the existing planner
+ * routes stable; only directly endorsed standing project propositions from
+ * a multi-proposition plan get this additional supervised lane. */
+export function isMixedSemanticReviewCandidate(plan: SemanticCapturePlan, entry: SemanticCaptureEntry): boolean {
+  return plan.outcome === "proposed" && plan.entries.length > 1
+    && entry.route === "review_required"
+    && entry.reason === "multi_proposition_requires_review"
+    && !!entry.projectId && entry.quote.length > 0 && entry.quote.length <= 300
+    && entry.automaticPromotionAuthorized === false;
+}
+
 /** Classification is fixed by the narrow source-v2 project lane, not by
  * editable inbox fields or the assessor. Keep capture and automatic policy
  * on the same versioned definition. */
