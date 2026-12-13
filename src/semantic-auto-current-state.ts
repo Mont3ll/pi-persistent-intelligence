@@ -3,7 +3,7 @@ import { readEvidenceRecords } from "./evidence";
 import { isSemanticReviewEvidenceId, semanticTurnHasReviewEvidence } from "./semantic-source-binding";
 import { matchCandidateToRecords } from "./matching";
 import { verifyCandidate } from "./verifier";
-import { getCandidateMemoryKey } from "./memory-key";
+import { getCandidateMemoryKey, inferMemoryTopic } from "./memory-key";
 import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION } from "./semantic-capture-plan";
 import type { CaptureCandidate } from "./types";
 
@@ -21,7 +21,9 @@ export function semanticAutoCurrentStateAllowsNewAdd(
   candidate: CaptureCandidate,
 ): boolean {
   if (candidate.status !== "new" || candidate.worth_decision !== "candidate"
+    || candidate.id.startsWith("cap_sem_global_")
     || candidate.capture_source?.version !== 2
+    || candidate.capture_source.global_origin_project_id !== undefined
     || candidate.promotion_eligibility !== "review_only"
     || candidate.poisoning_risk === "high"
     || candidate.scope_targets?.length !== 1
@@ -50,6 +52,15 @@ export function semanticAutoCurrentStateAllowsNewAdd(
     || candidate.resource_id !== undefined) return false;
 
   const active = loadActiveRecords(root);
+  // A global active rule can apply in this project even when scope, tags,
+  // rule type or custom normalized keys differ. Compare statement-derived
+  // topics as a negative-only cross-scope hold, not semantic equivalence.
+  const topic = inferMemoryTopic({ statement: candidate.text });
+  if (topic !== "general" && active.some(record =>
+    record.scope.type === "global"
+    && (!record.profile_id || record.profile_id === "legacy-default")
+    && (!record.resource_id || record.resource_id === "curation")
+    && inferMemoryTopic({ statement: record.statement }) === topic)) return false;
   // Stored match metadata and an attacker-supplied normalized_key are not
   // authorization. Re-derive the key and matching state from the authenticated
   // proposition and the currently active canonical records.

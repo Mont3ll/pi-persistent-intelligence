@@ -15,7 +15,8 @@ describe("R4 public synthetic development corpus (not a holdout)", () => {
     expect(report.counts.expectedUseful).toBe(11);
     expect(report.counts.goldCandidateRoutes).toBe(4);
     expect(report.counts.goldMixedReviewRoutes).toBe(4);
-    expect(report.counts.usefulOutsideAllCandidateRoutes).toBe(3);
+    expect(report.counts.goldGlobalReviewRoutes).toBe(3);
+    expect(report.counts.usefulOutsideAllCandidateRoutes).toBe(0);
     expect(report.counts.missedUseful).toBe(11);
     expect(report.counts.missingResponses).toBe(20);
     expect(report.rates.usefulRecall.value).toBe(0);
@@ -33,7 +34,8 @@ describe("R4 public synthetic development corpus (not a holdout)", () => {
     expect(report.counts.correctUseful).toBe(11);
     expect(report.counts.correctCandidateRoutes).toBe(4);
     expect(report.counts.correctMixedReviewRoutes).toBe(4);
-    expect(report.rates.currentPolicyAllCandidateCoverage.value).toBe(8 / 11);
+    expect(report.counts.correctGlobalReviewRoutes).toBe(3);
+    expect(report.rates.currentPolicyAllCandidateCoverage.value).toBe(1);
     expect(report.counts.unsupportedUseful).toBe(0);
     expect(report.counts.unsupportedCandidateRoutes).toBe(0);
     expect(report.counts.modelAbstentions).toBe(2);
