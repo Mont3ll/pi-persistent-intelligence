@@ -15,6 +15,7 @@ export function commandSemanticAdapter(
   args: readonly string[] = [],
   timeoutMs = 20_000,
   environment?: Readonly<Record<string, string>>,
+  workingDirectory?: string,
 ): SemanticAdapter {
   if (!executable || !Number.isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 60_000
     || args.some(arg => typeof arg !== "string")) {
@@ -32,6 +33,7 @@ export function commandSemanticAdapter(
         const child = spawn(executable, [...args], {
           shell: false, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
           ...(childEnvironment === undefined ? {} : { env: childEnvironment }),
+          ...(workingDirectory === undefined ? {} : { cwd: workingDirectory }),
         });
         let deadline: ReturnType<typeof setTimeout> | undefined;
         const finish = (error?: string, value?: unknown): void => {

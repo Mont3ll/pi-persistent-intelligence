@@ -117,8 +117,9 @@ export async function runApprovedSemanticBenchmark(input: {
   manifestRaw: string; goldRaw: string; approvedFingerprint: string;
   createAdapter: (context: BenchmarkRunContext) => SemanticAdapter;
 }) {
-  const { manifest, requests, summary } = plan(input.manifestRaw, input.goldRaw);
-  if (!digest(input.approvedFingerprint) || input.approvedFingerprint !== summary.fingerprint)
+  const { manifestRaw, goldRaw, approvedFingerprint, createAdapter } = input;
+  const { manifest, requests, summary } = plan(manifestRaw, goldRaw);
+  if (!digest(approvedFingerprint) || approvedFingerprint !== summary.fingerprint)
     throw new Error("benchmark_approval_mismatch");
   restrictedRoot(manifest.ledgerRoot);
   const directory = join(manifest.ledgerRoot, summary.fingerprint);
@@ -132,7 +133,7 @@ export async function runApprovedSemanticBenchmark(input: {
   writeExclusive(journal, "");
   writeExclusive(predictionPath, "");
   syncDirectory(directory);
-  const adapter = input.createAdapter(Object.freeze({ manifest, directory }));
+  const adapter = createAdapter(Object.freeze({ manifest, directory }));
   let attempted = 0, transportFailures = 0, invalidResponses = 0, modelAbstentions = 0;
   const predictions: string[] = [];
   for (const item of requests) {
@@ -170,7 +171,7 @@ export async function runApprovedSemanticBenchmark(input: {
     complete: attempted === requests.length && transportFailures === 0,
     // These are local worker invocations, not measured provider HTTP calls or billing.
     actualProviderRequests: null, actualProviderSpend: null,
-    scoring: scoreSemanticBenchmark(input.goldRaw, predictions.join(""), manifest.partition),
+    scoring: scoreSemanticBenchmark(goldRaw, predictions.join(""), manifest.partition),
   };
   writeExclusive(join(directory, "report.json"), JSON.stringify(report, null, 2) + "\n");
   syncDirectory(directory);

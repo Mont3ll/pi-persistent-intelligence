@@ -122,6 +122,43 @@ describe("R4 approved read-only benchmark run", () => {
       expect(readFileSync(join(f.root, sha(f.raw), "predictions.jsonl"), "utf8")).not.toContain("RAW_MODEL_SENTINEL");
     } finally { f.close(); }
   });
+  test("all gold rows validate before adapter creation and no calls follow a transport failure", async () => {
+    const f = fixture();
+    try {
+      const second = JSON.stringify({ id: "two", group: "two", partition: "development",
+        original: { sessionId: "two", turnId: "two", text: "No labelled rule." }, expected: [] }) + "\n";
+      const valid = gold + second;
+      const invalid = gold + second.replace('"expected":[]', '"expected":[{}]');
+      const rawFor = (data: string) => JSON.stringify({ ...f.manifest, datasetSha256: sha(data), maxAttempts: 2 });
+      let factories = 0, attempts = 0;
+      const run = (data: string) => runApprovedSemanticBenchmark({
+        manifestRaw: rawFor(data), goldRaw: data, approvedFingerprint: sha(rawFor(data)),
+        createAdapter: () => {
+          factories++;
+          return { assess: async () => { attempts++; throw new Error("transport_failure"); } };
+        },
+      });
+      await expect(run(invalid)).rejects.toThrow();
+      expect(factories).toBe(0);
+      const r = await run(valid);
+      expect(attempts).toBe(1);
+      expect(r.scoring.counts.missingResponses).toBe(2);
+      expect(r.complete).toBe(false);
+    } finally { f.close(); }
+  });
+  test("explicit model abstention is preserved as distinct from malformed output", async () => {
+    const f = fixture();
+    try {
+      const r = await runApprovedSemanticBenchmark({ manifestRaw: f.raw, goldRaw: gold, approvedFingerprint: sha(f.raw),
+        createAdapter: () => ({ assess: async request => ({
+          version: 1, sourceHash: request.source.hash, outcome: "abstain", propositions: [],
+        }) }) });
+      expect(r.modelAbstentions).toBe(1);
+      expect(r.invalidResponses).toBe(0);
+      expect(r.scoring.counts.modelAbstentions).toBe(1);
+      expect(r.scoring.counts.missedUseful).toBe(1);
+    } finally { f.close(); }
+  });
   test("insecure ledger root is rejected before adapter creation", async () => {
     const f = fixture();
     try {
@@ -130,18 +167,20 @@ describe("R4 approved read-only benchmark run", () => {
         createAdapter: () => { throw new Error("unexpected_adapter"); } })).rejects.toThrow("unsafe_benchmark_ledger_root");
     } finally { f.close(); }
   });
-  test("explicit child environment does not inherit ambient credentials", async () => {
+  test("explicit child environment and cwd do not inherit ambient credentials or caller cwd", async () => {
+    const f = fixture();
     const prior = process.env.PI_R4_TEST_AMBIENT_SENTINEL;
     process.env.PI_R4_TEST_AMBIENT_SENTINEL = "secret";
     try {
       const adapter = commandSemanticAdapter(process.execPath, ["-e",
-        "process.stdout.write(JSON.stringify({ambient:process.env.PI_R4_TEST_AMBIENT_SENTINEL??null,explicit:process.env.PI_R4_TEST_EXPLICIT??null}))"], 5000,
-        { PI_R4_TEST_EXPLICIT: "only" });
+        "process.stdout.write(JSON.stringify({ambient:process.env.PI_R4_TEST_AMBIENT_SENTINEL??null,explicit:process.env.PI_R4_TEST_EXPLICIT??null,cwd:process.cwd()}))"], 5000,
+        { PI_R4_TEST_EXPLICIT: "only" }, f.root);
       const r = await adapter.assess({ version: 1, source: { role: "user", sessionId: "a", turnId: "b", text, hash: sha(text) }, instructions: "test" });
-      expect(r).toEqual({ ambient: null, explicit: "only" });
+      expect(r).toEqual({ ambient: null, explicit: "only", cwd: f.root });
     } finally {
       if (prior === undefined) delete process.env.PI_R4_TEST_AMBIENT_SENTINEL;
       else process.env.PI_R4_TEST_AMBIENT_SENTINEL = prior;
+      f.close();
     }
   });
 });

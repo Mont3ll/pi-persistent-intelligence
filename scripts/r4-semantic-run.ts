@@ -45,7 +45,7 @@ try {
           PATH: "/usr/bin:/bin", HOME: home, TMPDIR: tmp,
           PI_R4_PI_PROVIDER: manifest.provider, PI_R4_PI_MODEL: manifest.model,
           PI_R4_PI_API_KEY: credential,
-        });
+        }, directory);
       },
     });
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
