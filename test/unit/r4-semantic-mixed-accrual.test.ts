@@ -89,6 +89,31 @@ describe("R4 mixed project proposition accrual without automatic authority", () 
       expect(readCanonicalGeneration(f.root)).toBe(0);
     } finally { f.close(); }
   });
+  test("a mixed second assessment fences a previously pending singleton without duplicating its text", async () => {
+    const f = setup();
+    try {
+      let calls = 0;
+      const result = await promoteSemanticTurnAutomatically({
+        root: f.root, original, projectId: f.projectId, now,
+        trustedTranscriptOptions: f.trustedTranscriptOptions,
+        adapter: { assess: async req => ({
+          version: 1, sourceHash: req.source.hash, outcome: "proposed",
+          propositions: ++calls === 1 ? [ps[0]!] : [ps[0]!, ps[2]!],
+        }) },
+      });
+      expect(calls).toBe(2);
+      expect(result.applied_ops).toBe(0);
+      expect(listCandidates(f.root)).toHaveLength(1);
+      const rows = readEvidenceRecords(f.root);
+      const marker = rows.find(e => e.id.startsWith("ev_sem_review_turn_"))!;
+      expect(marker.polarity).toBe("qualifies");
+      expect(marker.related_memory_ids).toEqual([]);
+      expect(marker.source_summary).not.toContain(a);
+      expect((await f.run([ps[0]!])).applied_ops).toBe(0);
+      expect(readEvidenceRecords(f.root)).toEqual(rows);
+      expect(readCanonicalGeneration(f.root)).toBe(0);
+    } finally { f.close(); }
+  });
   test("review evidence excludes generic auto curation and forged auto patch", async () => {
     const f = setup();
     try {

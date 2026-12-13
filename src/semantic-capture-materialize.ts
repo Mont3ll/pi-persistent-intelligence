@@ -53,6 +53,7 @@ export function materializeSemanticCaptureCandidates(
     return { ...result, rejected: plan.entries.length || 1 };
   const priorReview = semanticTurnHasReviewEvidence(evidenceRows, original.sessionId, original.turnId, fullHash);
   const current = new Set(listCandidates(root).map(candidate => candidate.id));
+  let mixedExisting = false;
   for (const entry of plan.entries) {
     const mixedReview = isMixedSemanticReviewCandidate(plan, entry);
     if ((!mixedReview && (plan.entries.length !== 1 || entry.route !== "durable_candidate")) || entry.automaticPromotionAuthorized
@@ -68,6 +69,7 @@ export function materializeSemanticCaptureCandidates(
     const id = semanticCandidateId(original.sessionId, original.turnId,
       fullHash, entry.start, entry.end, verifiedProjectId);
     if (current.has(id)) {
+      if (mixedReview) mixedExisting = true;
       result.already_present++;
       continue;
     }
@@ -142,6 +144,26 @@ export function materializeSemanticCaptureCandidates(
     current.add(id);
     if (persisted.action === "created") result.created++;
     else result.already_present++;
+  }
+  // If all newly observed mixed-review spans already had singleton
+  // candidates, persist a non-supporting turn hold instead of changing
+  // their evidence IDs or duplicating their text. The marker is never a
+  // proposition or a source-authorizing evidence record.
+  if (mixedExisting && !semanticTurnHasReviewEvidence(readEvidenceRecords(root),
+    original.sessionId, original.turnId, fullHash)) {
+    appendEvidenceRecordIfMissing(root, {
+      id: "ev_sem_review_turn_" + createHash("sha256").update(JSON.stringify([
+        "mixed-review-turn-v1", original.sessionId, original.turnId, fullHash, verifiedProjectId,
+      ])).digest("hex").slice(0, 24),
+      resource_id: "curation", profile_id: "legacy-default", created_at: now,
+      source_kind: "conversation", source_session_id: original.sessionId,
+      source_turn_id: original.turnId, source_message_sha256: fullHash,
+      source_ref: `session:${original.sessionId}:turn:${original.turnId}`,
+      source_summary: "[semantic mixed-turn review hold]",
+      trust_class: "agent_inference", polarity: "qualifies", related_memory_ids: [],
+      scope_level: "project", scope_ref: verifiedProjectId,
+      tags: ["semantic-review-fence"], notes: "capture_evidence_semantic_review_turn_v1",
+    });
   }
   return result;
 }
