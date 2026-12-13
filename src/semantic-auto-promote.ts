@@ -10,6 +10,7 @@ import { proposeSemanticCapturePlan, isGlobalSemanticReviewCandidate } from "./s
 import { semanticCandidateId } from "./semantic-source-binding";
 import { issueSemanticAutoPermit } from "./semantic-auto-permit";
 import { semanticAutoCurrentStateAllowsNewAdd } from "./semantic-auto-current-state";
+import { assessCanonicalContext, type CanonicalContextAdapter } from "./semantic-canonical-context";
 import { verifyCandidateTranscriptSource, type TranscriptProofOptions } from "./transcript-proof";
 import type { OriginalTurn, SemanticAdapter } from "./semantic-assessment";
 import type { MemoryPatch } from "./types";
@@ -20,6 +21,9 @@ export interface SemanticAutoPromotionOptions {
   projectId: string;
   now: string;
   adapter: SemanticAdapter;
+  /** Explicit trusted experimental adapter; never resolved from ambient
+   * host/provider configuration. Existing installed host behavior is unchanged. */
+  canonicalContextAdapter?: CanonicalContextAdapter;
   trustedTranscriptOptions?: TranscriptProofOptions;
 }
 
@@ -121,6 +125,16 @@ export async function promoteSemanticTurnAutomatically(
     return held("canonical_generation_changed_after_proposal", created);
   if (!semanticAutoCurrentStateAllowsNewAdd(root, candidate))
     return held("canonical_match_or_verification_requires_review", created);
+  // Optional negative-only experiment. Do not invoke an assessor to
+  // override a deterministic hold. Existing installed callers omit it.
+  if (options.canonicalContextAdapter) {
+    const context = await assessCanonicalContext(root, candidate, proposalGeneration, options.canonicalContextAdapter);
+    if (context.status === "held") return held("canonical_context_" + context.reason, created);
+    if (readCanonicalGeneration(root) !== proposalGeneration)
+      return held("canonical_generation_changed_after_context", created);
+    if (!semanticAutoCurrentStateAllowsNewAdd(root, candidate))
+      return held("canonical_match_or_verification_requires_review", created);
+  }
   const autoOp = { ...selected, default_selected: true };
   const autoPatch: MemoryPatch = {
     ...proposal,
