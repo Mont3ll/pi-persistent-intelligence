@@ -11,6 +11,7 @@ const required = [
   "scripts/r4-semantic-score.ts",
   "scripts/r4-semantic-run.ts",
   "scripts/r4-canonical-score.ts",
+  "scripts/r4-canonical-run.ts",
 ];
 
 describe("R4 evaluation package distribution contract", () => {

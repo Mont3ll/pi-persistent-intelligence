@@ -10,13 +10,13 @@ const MAX_STDOUT_BYTES = 64 * 1024;
  * credential and data-transmission opt-in with guarded semantic mode enabled.
  * This module does not itself authorize canonical writes.
  */
-export function commandSemanticAdapter(
+export function commandJsonAdapter<Request>(
   executable: string,
   args: readonly string[] = [],
   timeoutMs = 20_000,
   environment?: Readonly<Record<string, string>>,
   workingDirectory?: string,
-): SemanticAdapter {
+): { assess(req: Request): Promise<unknown> } {
   if (!executable || !Number.isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 60_000
     || args.some(arg => typeof arg !== "string")) {
     throw new Error("invalid_semantic_command_configuration");
@@ -25,7 +25,7 @@ export function commandSemanticAdapter(
   // environment behavior. No credential values are emitted in diagnostics.
   const childEnvironment = environment === undefined ? undefined : { ...environment };
   return {
-    assess(req: SemanticRequest): Promise<unknown> {
+    assess(req: Request): Promise<unknown> {
       return new Promise((resolve, reject) => {
         let done = false;
         let bytes = 0;
@@ -73,4 +73,10 @@ export function commandSemanticAdapter(
       });
     },
   };
+}
+
+/** Preserve the existing proposition adapter API and behavior. */
+export function commandSemanticAdapter(executable:string,args:readonly string[] = [],timeoutMs=20_000,
+  environment?:Readonly<Record<string,string>>,workingDirectory?:string):SemanticAdapter {
+  return commandJsonAdapter<SemanticRequest>(executable,args,timeoutMs,environment,workingDirectory);
 }

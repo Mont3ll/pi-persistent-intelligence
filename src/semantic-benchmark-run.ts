@@ -4,9 +4,14 @@ import { isAbsolute, join, resolve } from "node:path";
 import { parseSemanticBenchmark, scoreSemanticBenchmark } from "./semantic-benchmark";
 import { semanticRequest, validateSemanticProposal, type SemanticAdapter, type SemanticRequest } from "./semantic-assessment";
 
+import { prepareCanonicalBenchmark, scoreCanonicalBenchmark } from "./semantic-canonical-benchmark";
+import type { CanonicalContextRequest } from "./semantic-canonical-context";
+import { sanitizeCanonicalResponse } from "./semantic-canonical-wire";
+
 type Partition = "development" | "holdout";
+type Protocol = "propositions" | "canonical-relations-v1";
 type Manifest = Readonly<{
-  version: 1; datasetSha256: string; partition: Partition;
+  version: 1 | 2; protocol?: "canonical-relations-v1"; requestSetSha256?: string; datasetSha256: string; partition: Partition;
   dataClass: "reviewed-public-synthetic"; mode: "loopback" | "provider";
   provider: string; model: string; declaredDestination: string;
   declaredRetention: string; ledgerRoot: string;
@@ -24,22 +29,24 @@ const keys = ["version","datasetSha256","partition","dataClass","mode","provider
   "declaredRetention","ledgerRoot","maxAttempts","maxRequestBytes","maxTotalRequestBytes",
   "reserveMicrosPerAttempt","maxReservedMicros","operatorReview","externalControls"].sort();
 
-function readManifest(raw: string): Manifest {
+function readManifest(raw: string, protocol: Protocol): Manifest {
+  const canonical = protocol === "canonical-relations-v1";
+  const requiredKeys = canonical ? [...keys, "protocol", "requestSetSha256"].sort() : keys;
   if (Buffer.byteLength(raw) > 16_384) throw new Error("invalid_run_manifest");
   let value: unknown;
   try { value = JSON.parse(raw); } catch { throw new Error("invalid_run_manifest"); }
   if (!value || typeof value !== "object" || Array.isArray(value)
-    || JSON.stringify(Object.keys(value).sort()) !== JSON.stringify(keys)) throw new Error("invalid_run_manifest");
+    || JSON.stringify(Object.keys(value).sort()) !== JSON.stringify(requiredKeys)) throw new Error("invalid_run_manifest");
   const m = value as Record<string, unknown>;
-  if (m.version !== 1 || !digest(m.datasetSha256)
+  if (m.version !== (canonical ? 2 : 1) || (canonical && (m.protocol !== protocol || !digest(m.requestSetSha256))) || !digest(m.datasetSha256)
     || (m.partition !== "development" && m.partition !== "holdout")
     || m.dataClass !== "reviewed-public-synthetic"
     || (m.mode !== "loopback" && m.mode !== "provider")
     || !bounded(m.provider, 128) || !bounded(m.model, 256)
     || !bounded(m.declaredDestination, 512) || !bounded(m.declaredRetention, 512)
     || !bounded(m.ledgerRoot, 4096) || !isAbsolute(m.ledgerRoot) || resolve(m.ledgerRoot) !== m.ledgerRoot
-    || !integer(m.maxAttempts, 1, 500) || !integer(m.maxRequestBytes, 1, 36_000)
-    || !integer(m.maxTotalRequestBytes, 1, 18_000_000)
+    || !integer(m.maxAttempts, 1, 500) || !integer(m.maxRequestBytes, 1, canonical ? 48_000 : 36_000)
+    || !integer(m.maxTotalRequestBytes, 1, canonical ? 24_000_000 : 18_000_000)
     || !integer(m.reserveMicrosPerAttempt, 0, 1_000_000_000)
     || !integer(m.maxReservedMicros, 0, 1_000_000_000)
     || m.operatorReview !== "confirmed"
@@ -51,28 +58,31 @@ function readManifest(raw: string): Manifest {
   return Object.freeze(m as Manifest);
 }
 
-type Planned = Readonly<{ id: string; request: SemanticRequest }>;
+type Planned<R> = Readonly<{ id: string; request: R }>;
 /** Parse the entire corpus before sending a single request. The approved
  * raw manifest fingerprint binds all fields, including the exact corpus bytes,
  * partition, destination declarations and budgets. No gold labels or original
  * session/turn identifiers are sent to the assessor. */
-function plan(manifestRaw: string, goldRaw: string) {
-  const manifest = readManifest(manifestRaw);
+function planRequests<R>(manifestRaw: string, goldRaw: string, protocol: Protocol,
+  build: (raw: string, partition: Partition) => readonly Planned<R>[]) {
+  const manifest = readManifest(manifestRaw, protocol);
   if (hash(goldRaw) !== manifest.datasetSha256) throw new Error("dataset_fingerprint_mismatch");
-  const selected = parseSemanticBenchmark(goldRaw).filter(row => row.partition === manifest.partition);
+  const selected = build(goldRaw, manifest.partition);
   if (!selected.length || selected.length > manifest.maxAttempts) throw new Error("attempt_budget_exceeded");
   let bytes = 0;
-  const requests: Planned[] = selected.map((row, i) => {
-    const request = semanticRequest({ sessionId: "benchmark-session", turnId: "case-" + (i + 1), text: row.original.text });
+  const requests = selected.map(({id,request}) => {
     const size = Buffer.byteLength(JSON.stringify(request));
     if (size > manifest.maxRequestBytes) throw new Error("request_budget_exceeded");
     bytes += size;
-    return Object.freeze({ id: row.id, request });
+    return Object.freeze({ id, request });
   });
   if (bytes > manifest.maxTotalRequestBytes) throw new Error("total_request_budget_exceeded");
   const reservedMicros = requests.length * manifest.reserveMicrosPerAttempt;
   if (reservedMicros > manifest.maxReservedMicros) throw new Error("estimated_spend_budget_exceeded");
+  const requestSetSha256 = hash(JSON.stringify(requests.map(item => item.request)));
+  if (manifest.protocol && requestSetSha256 !== manifest.requestSetSha256) throw new Error("request_set_fingerprint_mismatch");
   const summary = Object.freeze({ fingerprint: hash(manifestRaw), datasetSha256: manifest.datasetSha256,
+    ...(manifest.protocol ? { protocol: manifest.protocol, requestSetSha256 } : {}),
     partition: manifest.partition, dataClass: manifest.dataClass, mode: manifest.mode,
     provider: manifest.provider, model: manifest.model, declaredDestination: manifest.declaredDestination,
     declaredRetention: manifest.declaredRetention, plannedAttempts: requests.length,
@@ -81,8 +91,27 @@ function plan(manifestRaw: string, goldRaw: string) {
   return { manifest, requests, summary };
 }
 
+function plan(manifestRaw: string, goldRaw: string) {
+  return planRequests(manifestRaw, goldRaw, "propositions", (raw, partition) =>
+    parseSemanticBenchmark(raw).filter(row => row.partition === partition).map((row,i) => ({
+      id: row.id, request: semanticRequest({sessionId:"benchmark-session",turnId:"case-"+(i+1),text:row.original.text}),
+    })));
+}
+function canonicalPlan(manifestRaw: string, goldRaw: string) {
+  return planRequests(manifestRaw, goldRaw, "canonical-relations-v1", prepareCanonicalBenchmark);
+}
 export function prepareSemanticBenchmarkRun(manifestRaw: string, goldRaw: string) {
   return plan(manifestRaw, goldRaw).summary;
+}
+/** No execution or ledger access. Hash exactly the ordered request array. */
+export function describeCanonicalBenchmarkRun(goldRaw: string, partition: Partition) {
+  const requests = prepareCanonicalBenchmark(goldRaw, partition).map(item => item.request);
+  return { protocol: "canonical-relations-v1" as const, partition, datasetSha256: hash(goldRaw),
+    requestSetSha256: hash(JSON.stringify(requests)), plannedAttempts: requests.length,
+    plannedRequestBytes: requests.reduce((total, request) => total + Buffer.byteLength(JSON.stringify(request)), 0) };
+}
+export function prepareCanonicalBenchmarkRun(manifestRaw: string, goldRaw: string) {
+  return canonicalPlan(manifestRaw, goldRaw).summary;
 }
 
 function syncDirectory(path: string) {
@@ -113,12 +142,15 @@ export interface BenchmarkRunContext {
  * and credential environment; this library is not a sandbox against callers
  * with arbitrary JS/filesystem access. A one-shot reservation is durable in
  * the approved ledger, never silently reused after partial execution. */
-export async function runApprovedSemanticBenchmark(input: {
+type RunInput<R> = {
   manifestRaw: string; goldRaw: string; approvedFingerprint: string;
-  createAdapter: (context: BenchmarkRunContext) => SemanticAdapter;
-}) {
-  const { manifestRaw, goldRaw, approvedFingerprint, createAdapter } = input;
-  const { manifest, requests, summary } = plan(manifestRaw, goldRaw);
+  createAdapter: (context: BenchmarkRunContext) => { assess(request: R): Promise<unknown> };
+};
+type Sanitized = { response: unknown; state: "invalid_response" | "proposal_only" | "model_abstained" | "relations_validated" };
+async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof planRequests<R>>,
+  sanitize: (request:R, raw:unknown) => Sanitized, score:(gold:string,predictions:string,partition:Partition)=>S) {
+  const { goldRaw, approvedFingerprint, createAdapter } = input;
+  const { manifest, requests, summary } = prepared;
   if (!digest(approvedFingerprint) || approvedFingerprint !== summary.fingerprint)
     throw new Error("benchmark_approval_mismatch");
   restrictedRoot(manifest.ledgerRoot);
@@ -149,16 +181,9 @@ export async function runApprovedSemanticBenchmark(input: {
       appendDurable(journal, { attempt: attempted, state: "transport_failed", elapsedMs: Math.max(0, performance.now() - started) });
       break;
     }
-    const review = validateSemanticProposal(item.request, raw);
-    let response: unknown = {};
-    let state = "invalid_response";
-    if (review.status === "proposal_only") {
-      response = review.result; state = "proposal_only";
-    } else if (review.reason === "model_abstained") {
-      modelAbstentions++;
-      response = { version: 1, sourceHash: item.request.source.hash, outcome: "abstain", propositions: [] };
-      state = "model_abstained";
-    } else invalidResponses++;
+    const {response,state} = sanitize(item.request, raw);
+    if (state === "model_abstained") modelAbstentions++;
+    else if (state === "invalid_response") invalidResponses++;
     // Only validator-detached source-bound proposals, a valid abstention,
     // or a sanitized invalid envelope are persisted. No raw model errors.
     const prediction = { id: item.id, response };
@@ -171,9 +196,26 @@ export async function runApprovedSemanticBenchmark(input: {
     complete: attempted === requests.length && transportFailures === 0,
     // These are local worker invocations, not measured provider HTTP calls or billing.
     actualProviderRequests: null, actualProviderSpend: null,
-    scoring: scoreSemanticBenchmark(goldRaw, predictions.join(""), manifest.partition),
+    scoring: score(goldRaw, predictions.join(""), manifest.partition),
   };
   writeExclusive(join(directory, "report.json"), JSON.stringify(report, null, 2) + "\n");
   syncDirectory(directory);
   return report;
+}
+
+export async function runApprovedSemanticBenchmark(input: RunInput<SemanticRequest> & {
+  createAdapter: (context: BenchmarkRunContext) => SemanticAdapter;
+}) {
+  return execute(input, plan(input.manifestRaw,input.goldRaw), (request,raw) => {
+    const review=validateSemanticProposal(request,raw);
+    if (review.status === "proposal_only") return {response:review.result,state:"proposal_only"};
+    if (review.reason === "model_abstained") return {response:{version:1,sourceHash:request.source.hash,outcome:"abstain",propositions:[]},state:"model_abstained"};
+    return {response:{},state:"invalid_response"};
+  },scoreSemanticBenchmark);
+}
+export async function runApprovedCanonicalBenchmark(input: RunInput<CanonicalContextRequest>) {
+  return execute(input, canonicalPlan(input.manifestRaw,input.goldRaw), (request,raw) => {
+    const response=sanitizeCanonicalResponse(request,raw);
+    return response === null ? {response:null,state:"invalid_response"} : {response,state:"relations_validated"};
+  },scoreCanonicalBenchmark);
 }
