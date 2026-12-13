@@ -8,6 +8,7 @@ const manifest = JSON.parse(readFileSync(new URL("package.json", root), "utf8"))
 const required = [
   "scripts/r4-pi-semantic-worker.ts",
   "scripts/r4-semantic-evaluate.ts",
+  "scripts/r4-semantic-score.ts",
 ];
 
 describe("R4 evaluation package distribution contract", () => {

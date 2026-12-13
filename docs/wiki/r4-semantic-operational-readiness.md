@@ -1,6 +1,6 @@
 # R4 operational readiness — preparatory work
 
-Status: UNVERIFIED preparation on a separate descendant of PR #52 HEAD `919936d56223031559bf184e822b49564664fa91`. Parent remains BLOCKED pending fully pinned installed SDK and feature-OFF qualification. No acceptance transfer, release, or live activation. Do not ask the local verifier to qualify this changing branch before the parent gate closes and the next implementation batch is complete.
+Status: UNVERIFIED preparation on a separate descendant of PR #52 HEAD `919936d56223031559bf184e822b49564664fa91`. Parent is independently ACCEPTED for scoped synthetic automatic-governance and installed-SDK qualification; see PR #52 final verifier record. No acceptance transfer, release, or live activation. Do not ask the local verifier to qualify this changing branch before the parent gate closes and the next implementation batch is complete.
 
 ## Work division and quota
 
@@ -8,9 +8,9 @@ Source agent owns source inspection, implementation, test authorship, documentat
 
 ## Distribution
 
-Ship only the two documented R4 script entry points, not arbitrary development scripts. Test manifest contract now; actual npm pack, byte parity, isolated consumer import, worker SDK resolution and no-credential/no-provider controls remain environment-dependent. Package version and extension entry points unchanged. No SDK auto-install or model selection introduced. Worker/evaluator remain experiments, not production-ready.
+Ship the two documented R4 evaluation entry points and the offline proposition scorer, not arbitrary development scripts. Test manifest contract now; actual npm pack, byte parity, isolated consumer import, worker SDK resolution and no-credential/no-provider controls remain environment-dependent. Package version and extension entry points unchanged. No SDK auto-install or model selection introduced. Worker/evaluator remain experiments, not production-ready.
 
-## Next implementation batch (not yet implemented)
+## Next implementation batch (in progress)
 
 1. Define proposition-level benchmark and separate durable capture coverage, review routing, automatic authority and later-session retrieval. Preserve full-turn source hashes/spans and independently labelled expected propositions, endorsement, duration, scope and safe disposition. Mixed/late/multiple cases must not be scored only as a whole-turn binary outcome.
 2. Define development vs independently adjudicated blind holdout partitions and dataset manifest. Include durable paraphrases, time-bounded/quoted/opt-out examples, multilingual/Unicode, unrelated text and applicable existing canonical records. Keep owner-private holdouts local. Report denominators, missing/extra spans, incorrect scope, false durable, false holds, abstention, actual unauthorized writes and useful writes, recall precision/coverage, latency and cost separately. Set thresholds before blind evaluation with the owner; zero unauthorized tested writes is necessary but not universal proof.
@@ -21,4 +21,8 @@ Ship only the two documented R4 script entry points, not arbitrary development s
 
 ## Acceptance sequencing
 
-PR #52 final SDK qualification first, exact source unchanged. After acceptance, reconcile this preparatory branch with that exact accepted parent (if parent changes, inspect/reconcile rather than assume). Complete implementation and source-side tests for the next batch before sending one exact-SHA independent runtime campaign. Do not silently waive missing frozen historical matrices; report reconstructed coverage accurately. Actual model evaluation and live deployment are separate owner-authorized gates.
+PR #52 final SDK qualification is recorded as scoped ACCEPT at the unchanged exact parent. Complete implementation and source-side tests for the next batch before sending one exact-SHA independent runtime campaign. Do not silently waive missing frozen historical matrices; report reconstructed coverage accurately. Actual model evaluation and live deployment are separate owner-authorized gates.
+
+## Implemented offline measurement foundation
+
+`src/semantic-benchmark.ts` and `scripts/r4-semantic-score.ts` implement read-only exact-span, label, useful coverage and current candidate-route scoring with partition and source fingerprint checks. See [benchmark contract](r4-semantic-benchmark.md). Nine unit tests authored; no real model evaluated. Gold annotation, blind partitioning, approval and remaining implementation are still outstanding. No local verification requested for this intermediate batch.

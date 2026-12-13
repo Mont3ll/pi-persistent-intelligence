@@ -25,6 +25,7 @@
     "src",
     "scripts/r4-pi-semantic-worker.ts",
     "scripts/r4-semantic-evaluate.ts",
+    "scripts/r4-semantic-score.ts",
     "skills",
     "docs/wiki",
     "docs/retain-recall-reflect.md",
