@@ -21,7 +21,7 @@ export function hasSemanticReviewLineage(
   }
   const refs = new Set([...(candidate.evidence_refs ?? []), ...(candidate.evidence_ids ?? [])]);
   return evidenceRecords.some(ev =>
-    (ev.notes === "capture_evidence_semantic_v1"
+    (ev.notes === "capture_evidence_semantic_v1" || ev.notes === "capture_evidence_semantic_review_v1"
       || ev.tags?.includes("source-span-v2")
       || ev.id.startsWith("ev_sem_"))
     && (refs.has(ev.id)

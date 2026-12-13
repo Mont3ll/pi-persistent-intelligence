@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { semanticRequest, validateSemanticProposal, type OriginalTurn, type SemanticProposition } from "./semantic-assessment";
-import { planSemanticCapture } from "./semantic-capture-plan";
+import { planSemanticCapture, isMixedSemanticReviewCandidate } from "./semantic-capture-plan";
 
 type Partition = "development" | "holdout";
 type Gold = { id: string; group: string; partition: Partition; original: OriginalTurn; expected: readonly SemanticProposition[] };
@@ -107,6 +107,8 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
     goldCandidateRoutes: 0, predictedCandidateRoutes: 0, correctCandidateRoutes: 0,
     unsupportedCandidateRoutes: 0, missedCandidateRoutes: 0,
     usefulOutsideCurrentCandidateRoute: 0,
+    goldMixedReviewRoutes: 0, predictedMixedReviewRoutes: 0, correctMixedReviewRoutes: 0,
+    unsupportedMixedReviewRoutes: 0, missedMixedReviewRoutes: 0, usefulOutsideAllCandidateRoutes: 0,
   };
   const labelCorrect = { disposition: 0, endorsement: 0, duration: 0, scope: 0 };
   const labelConfusion: Record<string, number> = {};
@@ -164,6 +166,14 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
       { status: "abstain", reason: "missing_response", canApply: false }, "benchmark-project");
     const expectedRoutes = expectedPlan.entries.filter(e => e.route === "durable_candidate");
     const actualRoutes = actualPlan.entries.filter(e => e.route === "durable_candidate");
+    const expectedReviewRoutes = expectedPlan.entries.filter(e => isMixedSemanticReviewCandidate(expectedPlan, e));
+    const actualReviewRoutes = actualPlan.entries.filter(e => isMixedSemanticReviewCandidate(actualPlan, e));
+    counts.goldMixedReviewRoutes += expectedReviewRoutes.length;
+    counts.predictedMixedReviewRoutes += actualReviewRoutes.length;
+    for (const entry of actualReviewRoutes) {
+      if (expectedReviewRoutes.some(g => g.start === entry.start && g.end === entry.end)) counts.correctMixedReviewRoutes++;
+      else counts.unsupportedMixedReviewRoutes++;
+    }
     counts.goldCandidateRoutes += expectedRoutes.length;
     counts.predictedCandidateRoutes += actualRoutes.length;
     for (const entry of expectedPlan.entries) bump(goldRouteCounts, entry.route);
@@ -176,6 +186,8 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
   counts.missedUseful = counts.expectedUseful - counts.correctUseful;
   counts.missedCandidateRoutes = counts.goldCandidateRoutes - counts.correctCandidateRoutes;
   counts.usefulOutsideCurrentCandidateRoute = counts.expectedUseful - counts.goldCandidateRoutes;
+  counts.missedMixedReviewRoutes = counts.goldMixedReviewRoutes - counts.correctMixedReviewRoutes;
+  counts.usefulOutsideAllCandidateRoutes = counts.expectedUseful - counts.goldCandidateRoutes - counts.goldMixedReviewRoutes;
   return {
     schema: "r4-proposition-score-v1", partition,
     goldSha256: sha(goldRaw), predictionSha256: sha(predictionRaw),
@@ -189,6 +201,8 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
       usefulRecall: fraction(counts.correctUseful, counts.expectedUseful),
       candidateRouteRecall: fraction(counts.correctCandidateRoutes, counts.goldCandidateRoutes),
       currentPolicyCandidateCoverage: fraction(counts.goldCandidateRoutes, counts.expectedUseful),
+      currentPolicyAllCandidateCoverage: fraction(counts.goldCandidateRoutes + counts.goldMixedReviewRoutes, counts.expectedUseful),
+      mixedReviewRouteRecall: fraction(counts.correctMixedReviewRoutes, counts.goldMixedReviewRoutes),
     },
   };
 }

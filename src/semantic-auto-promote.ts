@@ -58,11 +58,12 @@ export async function promoteSemanticTurnAutomatically(
 
   const first = await proposeSemanticCapturePlan(original, projectId, adapter);
   const firstEntry = first.entries[0];
-  if (first.outcome !== "proposed" || first.entries.length !== 1
-    || firstEntry?.route !== "durable_candidate"
-    || firstEntry.projectId !== projectId) return held("semantic_abstained");
-
+  if (first.outcome !== "proposed") return held("semantic_abstained");
+  // Accrue supervised project propositions before the unchanged single-entry
+  // auto gate. Mixed assessments never issue a permit or canonical operation.
   const materialized = materializeSemanticCaptureCandidates(root, original, first, projectId, now);
+  if (first.entries.length !== 1 || firstEntry?.route !== "durable_candidate"
+    || firstEntry.projectId !== projectId) return held("semantic_review_required", materialized.created);
   if (materialized.rejected || materialized.created + materialized.already_present !== 1)
     return held("semantic_candidate_not_materialized");
   const created = materialized.created;
