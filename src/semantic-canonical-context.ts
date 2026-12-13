@@ -12,7 +12,7 @@ export const CANONICAL_RELATIONS = Object.freeze([
 ] as const);
 export type CanonicalRelation = typeof CANONICAL_RELATIONS[number];
 
-type ContextRule = Readonly<{
+export type ContextRule = Readonly<{
   ref: string; statement: string; scope: MemoryRecord["scope"]["type"];
   layer: MemoryRecord["layer"];
   appliesWhen: readonly string[]; doesNotApplyWhen: readonly string[];
@@ -29,13 +29,13 @@ export interface CanonicalContextRequest {
  * subprocess or installed-host integration. Caller must authorize handling
  * all included canonical content. Not a DLP or transport sandbox. */
 export interface CanonicalContextAdapter {
-  assess(request: CanonicalContextRequest): Promise<unknown>;
+  assess(request: CanonicalContextRequest, signal: AbortSignal): Promise<unknown>;
 }
 export type CanonicalContextDecision =
   | { readonly status: "clear"; readonly reason: "empty_context" | "all_unrelated"; readonly canApply: false }
   | { readonly status: "held"; readonly reason: "context_unavailable" | "context_limit"
       | "secret_detected" | "context_changed" | "invalid_response"
-      | "assessor_unavailable" | "relationship_requires_review"; readonly canApply: false };
+      | "assessor_unavailable" | "assessor_deadline" | "relationship_requires_review"; readonly canApply: false };
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const instructions = [
@@ -47,6 +47,18 @@ const instructions = [
   "Return JSON text only: version=1, contextHash, relations: [{ref,relation}].",
   "Include exactly one entry per supplied rule. No extra fields or proposed operations.",
 ].join(" ");
+/** Shared production-shaped request for synthetic benchmark preparation.
+ * Only trusted, validated caller input is accepted here. No store access. */
+export function canonicalContextRequest(candidate: string, rules: readonly ContextRule[]): CanonicalContextRequest {
+  const detached = Object.freeze(rules.map(rule => Object.freeze({
+    ref: rule.ref, statement: rule.statement, scope: rule.scope, layer: rule.layer,
+    appliesWhen: Object.freeze([...rule.appliesWhen]),
+    doesNotApplyWhen: Object.freeze([...rule.doesNotApplyWhen]),
+    exceptions: Object.freeze([...rule.exceptions]),
+  })));
+  const body = { version: 1 as const, candidate, rules: detached, instructions };
+  return Object.freeze({ ...body, contextHash: sha(JSON.stringify(body)) });
+}
 type Snapshot = { request: CanonicalContextRequest; generation: number; identity: string };
 type Prepared = { status: "prepared"; snapshot: Snapshot } | Extract<CanonicalContextDecision, {status:"held"}>;
 const hold = (reason: Extract<CanonicalContextDecision, {status:"held"}>["reason"]): Extract<CanonicalContextDecision,{status:"held"}> =>
@@ -92,8 +104,7 @@ function prepare(root: string, candidate: CaptureCandidate, expectedGeneration: 
         appliesWhen: strings(record.applies_when), doesNotApplyWhen: strings(record.does_not_apply_when),
         exceptions: strings(record.known_exceptions) });
     }));
-    const body = { version: 1 as const, candidate: candidate.text, rules, instructions };
-    const request = Object.freeze({ ...body, contextHash: sha(JSON.stringify(body)) });
+    const request = canonicalContextRequest(candidate.text, rules);
     const wire = JSON.stringify(request);
     if (Buffer.byteLength(wire) > CANONICAL_CONTEXT_MAX_BYTES) return hold("context_limit");
     // Reject the entire request, not just the sensitive comparison. This
@@ -140,14 +151,25 @@ export function validateCanonicalRelations(request: CanonicalContextRequest, raw
 /** Read-only negative gate. A clear result cannot grant a permit or lift
  * existing lexical, curator, evidence, source or generation holds. */
 export async function assessCanonicalContext(root: string, candidate: CaptureCandidate,
-  expectedGeneration: number, adapter: CanonicalContextAdapter): Promise<CanonicalContextDecision> {
+  expectedGeneration: number, adapter: CanonicalContextAdapter, timeoutMs = 20_000): Promise<CanonicalContextDecision> {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60_000) return hold("context_unavailable");
   const prepared = prepare(root, candidate, expectedGeneration);
   if (prepared.status !== "prepared") return prepared;
   const { snapshot } = prepared;
   if (!snapshot.request.rules.length) return clear("empty_context");
   let raw: unknown;
-  try { raw = await adapter.assess(snapshot.request); }
-  catch { return hold("assessor_unavailable"); }
+  const controller = new AbortController();
+  const expired = Symbol("canonical_context_deadline");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<typeof expired>(resolve => {
+      timer = setTimeout(() => { resolve(expired); controller.abort(); }, timeoutMs);
+    });
+    raw = await Promise.race([deadline,
+      Promise.resolve().then(() => adapter.assess(snapshot.request, controller.signal))]);
+    if (raw === expired) return hold("assessor_deadline");
+  } catch { return hold("assessor_unavailable"); }
+  finally { if (timer !== undefined) clearTimeout(timer); }
   const current = prepare(root, candidate, expectedGeneration);
   if (current.status !== "prepared" || current.snapshot.identity !== snapshot.identity
     || current.snapshot.request.contextHash !== snapshot.request.contextHash)

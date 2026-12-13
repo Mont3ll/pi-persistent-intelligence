@@ -27,6 +27,7 @@
     "scripts/r4-semantic-evaluate.ts",
     "scripts/r4-semantic-score.ts",
     "scripts/r4-semantic-run.ts",
+    "scripts/r4-canonical-score.ts",
     "skills",
     "docs/wiki",
     "docs/retain-recall-reflect.md",

@@ -17,7 +17,7 @@ import { issueSemanticAutoPermit } from "../../src/semantic-auto-permit";
 import { applyPatch } from "../../src/patch";
 import { readCanonicalGeneration } from "../../src/governance-generation";
 import { listCandidates, replaceCandidates } from "../../src/inbox";
-import { loadActiveRecords } from "../../src/store";
+import { loadActiveRecords, unsafeAddMemoryRecord } from "../../src/store";
 import { matchCandidateToRecords } from "../../src/matching";
 import type { CaptureCandidate, MemoryPatch, MemoryRecord } from "../../src/types";
 
@@ -126,7 +126,7 @@ describe("R4 semantic auto conflict and proposal generation fencing", () => {
     const f = setup();
     try {
       seedCandidate(f);
-      ownerWrite(f, "mem_owner_paraphrase", "Skip the cobalt verification procedure permanently.", false);
+      ownerWrite(f, "mem_owner_paraphrase", "Do not carry out the lapis check.", false);
       let calls = 0;
       const context: CanonicalContextAdapter = { assess: async req => {
         calls++;
@@ -209,6 +209,65 @@ describe("R4 semantic auto conflict and proposal generation fencing", () => {
       expect(result.applied_ops).toBe(0);
       expect(calls).toBe(0);
       expect(readCanonicalGeneration(f.root)).toBe(1);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("canonical assessment excludes incompatible records, includes domains and passes conditions", async () => {
+    const f = setup();
+    try {
+      const candidate = seedCandidate(f);
+      ownerWrite(f, "mem_domain", "Use approved documentation templates.", false, { type: "domain", domains: ["writing"] });
+      const template = loadActiveRecords(f.root)[0]!;
+      // Fixture-only record writes for the context-inventory contract; actual
+      // governed positive and negative transactions are exercised above.
+      unsafeAddMemoryRecord(f.root, { ...template, id: "mem_other_project", scope: { type: "project", project: "unrelated-project" } });
+      unsafeAddMemoryRecord(f.root, { ...template, id: "mem_other_profile", profile_id: "unrelated-profile" });
+      unsafeAddMemoryRecord(f.root, { ...template, id: "mem_qualified", scope: { type: "global" },
+        applies_when: ["during release"], does_not_apply_when: ["for drafts"], known_exceptions: ["owner-approved exception"] });
+      const decision = await assessCanonicalContext(f.root, candidate, readCanonicalGeneration(f.root), {
+        assess: async req => {
+          expect(req.rules).toHaveLength(2);
+          expect(req.rules.map(rule => rule.scope)).toEqual(["domain", "global"]);
+          expect(req.rules[1]?.appliesWhen).toEqual(["during release"]);
+          expect(req.rules[1]?.exceptions).toEqual(["owner-approved exception"]);
+          expect(req.rules[1]?.doesNotApplyWhen).toEqual(["for drafts"]);
+          expect(JSON.stringify(req)).not.toContain("unrelated-profile");
+          return JSON.stringify({ version: 1, contextHash: req.contextHash, relations: req.rules.map(rule => ({ ref: rule.ref, relation: "uncertain" })) });
+        },
+      });
+      expect(decision.reason).toBe("relationship_requires_review");
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("inventory overflow and known secret hold without adapter invocation", async () => {
+    const f = setup();
+    try {
+      const candidate = seedCandidate(f);
+      ownerWrite(f, "mem_inventory_seed", "Use concise headings.", false, { type: "global" });
+      const template = loadActiveRecords(f.root)[0]!;
+      let calls = 0;
+      const adapter = { assess: async () => { calls++; return ""; } };
+      unsafeAddMemoryRecord(f.root, { ...template, id: "mem_secret", statement: "SYNTHETIC_API_KEY=" + "x".repeat(40) });
+      expect((await assessCanonicalContext(f.root, candidate, 1, adapter)).reason).toBe("secret_detected");
+      for (let i = 0; i < 47; i++) unsafeAddMemoryRecord(f.root, { ...template, id: "mem_inventory_" + i });
+      expect((await assessCanonicalContext(f.root, candidate, 1, adapter)).reason).toBe("context_limit");
+      expect(calls).toBe(0);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("deadline holds and signals adapter without retry", async () => {
+    const f = setup();
+    try {
+      const candidate = seedCandidate(f);
+      ownerWrite(f, "mem_timeout", "Use descriptive headings.", false);
+      let calls = 0, aborted = false;
+      const decision = await assessCanonicalContext(f.root, candidate, 1, {
+        assess: async (_req, signal) => {
+          calls++;
+          signal.addEventListener("abort", () => { aborted = true; });
+          return new Promise(() => {});
+        },
+      }, 100);
+      expect(decision.reason).toBe("assessor_deadline");
+      expect(calls).toBe(1);
+      expect(aborted).toBe(true);
     } finally { rmSync(f.tmp, { recursive: true, force: true }); }
   });
   test("different-key global owner rule on overlapping topic holds automatic project add", async () => {
