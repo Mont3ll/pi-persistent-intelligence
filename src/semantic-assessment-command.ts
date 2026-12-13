@@ -14,11 +14,15 @@ export function commandSemanticAdapter(
   executable: string,
   args: readonly string[] = [],
   timeoutMs = 20_000,
+  environment?: Readonly<Record<string, string>>,
 ): SemanticAdapter {
   if (!executable || !Number.isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 60_000
     || args.some(arg => typeof arg !== "string")) {
     throw new Error("invalid_semantic_command_configuration");
   }
+  // Snapshot explicit environments; existing callers retain their inherited
+  // environment behavior. No credential values are emitted in diagnostics.
+  const childEnvironment = environment === undefined ? undefined : { ...environment };
   return {
     assess(req: SemanticRequest): Promise<unknown> {
       return new Promise((resolve, reject) => {
@@ -27,6 +31,7 @@ export function commandSemanticAdapter(
         const chunks: Buffer[] = [];
         const child = spawn(executable, [...args], {
           shell: false, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
+          ...(childEnvironment === undefined ? {} : { env: childEnvironment }),
         });
         let deadline: ReturnType<typeof setTimeout> | undefined;
         const finish = (error?: string, value?: unknown): void => {

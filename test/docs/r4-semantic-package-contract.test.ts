@@ -9,6 +9,7 @@ const required = [
   "scripts/r4-pi-semantic-worker.ts",
   "scripts/r4-semantic-evaluate.ts",
   "scripts/r4-semantic-score.ts",
+  "scripts/r4-semantic-run.ts",
 ];
 
 describe("R4 evaluation package distribution contract", () => {
