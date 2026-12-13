@@ -2,9 +2,11 @@
 
 This is a read-only public/synthetic evaluation path, not a production context adapter. Reuse the existing proposition runner's exact manifest approval, restricted single-use reservation, durable attempt journal, local byte/attempt/estimated spend limits and stop-on-transport-failure behavior.
 
-Use the same manifest fields as [the proposition runner](r4-semantic-run.md), but version=2 and protocol="canonical-relations-v1" are mandatory. The proposition runner still accepts only version 1. Per-request maximum is 48,000 and cumulative maximum 24,000,000 bytes; actual chosen limits may be lower. The corpus is the canonical JSONL format, including gold labels, validated in full before any adapter construction. The summary includes the ordered request-set SHA-256. Approval binds exact manifest bytes and corpus bytes; freeze the implementation SHA and verify the request-set hash before authorizing inference. No claims of remote billing/retention/routing or comprehensive DLP.
+Use the same manifest fields as [the proposition runner](r4-semantic-run.md), but version=2, protocol="canonical-relations-v1" and requestSetSha256 are mandatory. The proposition runner still accepts only version 1. Per-request maximum is 48,000 and cumulative maximum 24,000,000 bytes; actual chosen limits may be lower. The corpus is the canonical JSONL format, including gold labels, validated in full before any adapter construction. The manifest and preflight bind the ordered request-set SHA-256 (hash of JSON.stringify of the request array, without local case IDs). Approval binds exact manifest, corpus and request-set bytes. Freeze the implementation SHA before authorizing inference. No claims of remote billing/retention/routing or comprehensive DLP.
 
-Prepare: bun scripts/r4-canonical-run.ts prepare manifest.json gold.jsonl
+First describe the selected partition, without ledger or adapter creation: bun scripts/r4-canonical-run.ts describe gold.jsonl development
+
+Copy datasetSha256 and requestSetSha256 from the output into the version-2 manifest, review all requests separately, then prepare: bun scripts/r4-canonical-run.ts prepare manifest.json gold.jsonl
 
 Run only after separate explicit owner authorization of model, exact corpus, manifest fingerprint, destination, retention and enforced external spend cap: bun scripts/r4-canonical-run.ts run manifest.json gold.jsonl APPROVED_FINGERPRINT
 

@@ -3,7 +3,7 @@ import { mkdirSync,readFileSync,statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { commandJsonAdapter } from "../src/semantic-assessment-command";
-import { prepareCanonicalBenchmarkRun,runApprovedCanonicalBenchmark } from "../src/semantic-benchmark-run";
+import { describeCanonicalBenchmarkRun,prepareCanonicalBenchmarkRun,runApprovedCanonicalBenchmark } from "../src/semantic-benchmark-run";
 import type { CanonicalContextRequest } from "../src/semantic-canonical-context";
 function read(path:string,limit:number){
   const stat=statSync(path);if(!stat.isFile()||stat.size>limit)throw Error("invalid_input");
@@ -12,6 +12,10 @@ function read(path:string,limit:number){
 }
 try {
   const [action,manifestPath,goldPath,approvedFingerprint]=process.argv.slice(2);
+  if (action==="describe") {
+    if (!manifestPath || (goldPath!=="development"&&goldPath!=="holdout") || process.argv.length!==5) throw Error("invalid_arguments");
+    process.stdout.write(JSON.stringify(describeCanonicalBenchmarkRun(read(manifestPath,8000000),goldPath),null,2)+"\n");
+  } else {
   if(!manifestPath||!goldPath||(action!=="prepare"&&action!=="run")
     ||process.argv.length!==(action==="prepare"?5:6))throw Error("invalid_arguments");
   const manifestRaw=read(manifestPath,16384),goldRaw=read(goldPath,8000000);
@@ -32,5 +36,6 @@ try {
       }});
     process.stdout.write(JSON.stringify(report,null,2)+"\n");
     if(!report.complete)process.exitCode=2;
+  }
   }
 } catch {process.stderr.write("canonical_benchmark_run_failed\n");process.exitCode=1;}

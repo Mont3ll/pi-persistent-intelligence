@@ -54,8 +54,9 @@ async function run(): Promise<void> {
   if (!provider || !modelId) throw new Error("explicit_model_required");
   const apiKey = process.env.PI_R4_PI_API_KEY?.trim();
   if (!apiKey) throw new Error("explicit_model_credential_required");
-  const input = readFileSync(0, "utf8");
-  if (Buffer.byteLength(input) > (canonical ? CANONICAL_CONTEXT_MAX_BYTES : MAX_REQUEST_BYTES)) throw new Error("request_too_large");
+  const bytes = readFileSync(0);
+  if (bytes.byteLength > (canonical ? CANONICAL_CONTEXT_MAX_BYTES : MAX_REQUEST_BYTES)) throw new Error("request_too_large");
+  const input = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   let parsed: unknown;
   try { parsed = JSON.parse(input) as unknown; }
   catch { throw new Error("invalid_request_json"); }

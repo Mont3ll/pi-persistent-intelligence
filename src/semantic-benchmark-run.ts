@@ -11,7 +11,7 @@ import { sanitizeCanonicalResponse } from "./semantic-canonical-wire";
 type Partition = "development" | "holdout";
 type Protocol = "propositions" | "canonical-relations-v1";
 type Manifest = Readonly<{
-  version: 1 | 2; protocol?: "canonical-relations-v1"; datasetSha256: string; partition: Partition;
+  version: 1 | 2; protocol?: "canonical-relations-v1"; requestSetSha256?: string; datasetSha256: string; partition: Partition;
   dataClass: "reviewed-public-synthetic"; mode: "loopback" | "provider";
   provider: string; model: string; declaredDestination: string;
   declaredRetention: string; ledgerRoot: string;
@@ -31,14 +31,14 @@ const keys = ["version","datasetSha256","partition","dataClass","mode","provider
 
 function readManifest(raw: string, protocol: Protocol): Manifest {
   const canonical = protocol === "canonical-relations-v1";
-  const requiredKeys = canonical ? [...keys, "protocol"].sort() : keys;
+  const requiredKeys = canonical ? [...keys, "protocol", "requestSetSha256"].sort() : keys;
   if (Buffer.byteLength(raw) > 16_384) throw new Error("invalid_run_manifest");
   let value: unknown;
   try { value = JSON.parse(raw); } catch { throw new Error("invalid_run_manifest"); }
   if (!value || typeof value !== "object" || Array.isArray(value)
     || JSON.stringify(Object.keys(value).sort()) !== JSON.stringify(requiredKeys)) throw new Error("invalid_run_manifest");
   const m = value as Record<string, unknown>;
-  if (m.version !== (canonical ? 2 : 1) || (canonical && m.protocol !== protocol) || !digest(m.datasetSha256)
+  if (m.version !== (canonical ? 2 : 1) || (canonical && (m.protocol !== protocol || !digest(m.requestSetSha256))) || !digest(m.datasetSha256)
     || (m.partition !== "development" && m.partition !== "holdout")
     || m.dataClass !== "reviewed-public-synthetic"
     || (m.mode !== "loopback" && m.mode !== "provider")
@@ -79,8 +79,10 @@ function planRequests<R>(manifestRaw: string, goldRaw: string, protocol: Protoco
   if (bytes > manifest.maxTotalRequestBytes) throw new Error("total_request_budget_exceeded");
   const reservedMicros = requests.length * manifest.reserveMicrosPerAttempt;
   if (reservedMicros > manifest.maxReservedMicros) throw new Error("estimated_spend_budget_exceeded");
+  const requestSetSha256 = hash(JSON.stringify(requests.map(item => item.request)));
+  if (manifest.protocol && requestSetSha256 !== manifest.requestSetSha256) throw new Error("request_set_fingerprint_mismatch");
   const summary = Object.freeze({ fingerprint: hash(manifestRaw), datasetSha256: manifest.datasetSha256,
-    ...(manifest.protocol ? { protocol: manifest.protocol, requestSetSha256: hash(JSON.stringify(requests.map(item => item.request))) } : {}),
+    ...(manifest.protocol ? { protocol: manifest.protocol, requestSetSha256 } : {}),
     partition: manifest.partition, dataClass: manifest.dataClass, mode: manifest.mode,
     provider: manifest.provider, model: manifest.model, declaredDestination: manifest.declaredDestination,
     declaredRetention: manifest.declaredRetention, plannedAttempts: requests.length,
@@ -100,6 +102,13 @@ function canonicalPlan(manifestRaw: string, goldRaw: string) {
 }
 export function prepareSemanticBenchmarkRun(manifestRaw: string, goldRaw: string) {
   return plan(manifestRaw, goldRaw).summary;
+}
+/** No execution or ledger access. Hash exactly the ordered request array. */
+export function describeCanonicalBenchmarkRun(goldRaw: string, partition: Partition) {
+  const requests = prepareCanonicalBenchmark(goldRaw, partition).map(item => item.request);
+  return { protocol: "canonical-relations-v1" as const, partition, datasetSha256: hash(goldRaw),
+    requestSetSha256: hash(JSON.stringify(requests)), plannedAttempts: requests.length,
+    plannedRequestBytes: requests.reduce((total, request) => total + Buffer.byteLength(JSON.stringify(request)), 0) };
 }
 export function prepareCanonicalBenchmarkRun(manifestRaw: string, goldRaw: string) {
   return canonicalPlan(manifestRaw, goldRaw).summary;
