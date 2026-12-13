@@ -114,6 +114,47 @@ describe("R4 mixed project proposition accrual without automatic authority", () 
       expect(readCanonicalGeneration(f.root)).toBe(0);
     } finally { f.close(); }
   });
+  test("interrupted singleton evidence is recovered without duplicate supporting rows", async () => {
+    const f = setup();
+    try {
+      let calls = 0;
+      await promoteSemanticTurnAutomatically({
+        root: f.root, original, projectId: f.projectId, now,
+        trustedTranscriptOptions: f.trustedTranscriptOptions,
+        adapter: { assess: async req => ({
+          version: 1, sourceHash: req.source.hash, outcome: "proposed",
+          propositions: ++calls === 1 ? [ps[0]!] : [{ ...ps[0]!, endorsement: "quoted" }],
+        }) },
+      });
+      const ev = readEvidenceRecords(f.root)[0]!;
+      // Simulate a capture interrupted after the evidence write in a disposable store.
+      replaceCandidates(f.root, []);
+      const result = await f.run([ps[0]!, ps[2]!]);
+      expect(result).toMatchObject({ candidates_created: 1, applied_ops: 0 });
+      const candidate = listCandidates(f.root)[0]!;
+      const rows = readEvidenceRecords(f.root);
+      expect(candidate.evidence_refs).toEqual([ev.id]);
+      expect(rows.filter(e => e.polarity === "supports")).toEqual([ev]);
+      expect(rows.filter(e => e.polarity === "qualifies")).toHaveLength(1);
+      expect((await f.run([ps[0]!])).applied_ops).toBe(0);
+      expect(readCanonicalGeneration(f.root)).toBe(0);
+    } finally { f.close(); }
+  });
+  test("edited mixed-review evidence cannot be rebound to an unchanged supervised proposal", async () => {
+    const f = setup();
+    try {
+      await f.run();
+      const patch = curateInbox(f.root, { mode: "supervised", now, trustedTranscriptOptions: f.trustedTranscriptOptions });
+      const op = patch.ops.find(op => op.record?.statement === a)!;
+      const candidate = listCandidates(f.root).find(c => c.text === a)!;
+      writeJsonl(f.paths.memory.evidence, readEvidenceRecords(f.root).map(e =>
+        e.id === candidate.evidence_refs[0] ? { ...e, notes: "capture_evidence_semantic_v1" } : e));
+      const receipt = applyPatch(f.root, patch, { now, selectedOpIds: [op.op_id], trustedTranscriptOptions: f.trustedTranscriptOptions });
+      expect(receipt.applied_ops).toHaveLength(0);
+      expect(readCanonicalGeneration(f.root)).toBe(0);
+      expect((await f.run([ps[0]!])).applied_ops).toBe(0);
+    } finally { f.close(); }
+  });
   test("review evidence excludes generic auto curation and forged auto patch", async () => {
     const f = setup();
     try {

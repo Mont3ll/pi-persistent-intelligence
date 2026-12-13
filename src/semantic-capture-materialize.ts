@@ -88,7 +88,12 @@ export function materializeSemanticCaptureCandidates(
     const sourceRef = `session:${original.sessionId}:turn:${original.turnId}`;
     const oldId = semanticEvidenceId(id, fullHash, entry.start, entry.end);
     const reviewId = semanticReviewEvidenceId(id, fullHash, entry.start, entry.end);
-    const evidenceId = mixedReview || priorReview || evidenceRows.some(ev => ev.id === reviewId) ? reviewId : oldId;
+    // Recover an interrupted singleton evidence write in its original
+    // namespace rather than duplicate supporting evidence when the next
+    // assessment is mixed. A separate non-supporting hold fences the turn.
+    const evidenceId = evidenceRows.some(ev => ev.id === reviewId) ? reviewId
+      : evidenceRows.some(ev => ev.id === oldId) ? oldId
+      : mixedReview || priorReview ? reviewId : oldId;
     // The semantic evidence namespace cannot collide with a legacy source
     // summary from the same turn. Interrupted/retried capture reuses the
     // exact evidence record instead of appending duplicates.
@@ -141,6 +146,7 @@ export function materializeSemanticCaptureCandidates(
       source_turn_ids: [`${original.sessionId}:${original.turnId}`],
     };
     const persisted = appendOrReinforceCandidate(root, candidate);
+    if (mixedReview && evidenceId === oldId) mixedExisting = true;
     current.add(id);
     if (persisted.action === "created") result.created++;
     else result.already_present++;
