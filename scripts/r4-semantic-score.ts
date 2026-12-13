@@ -9,7 +9,9 @@ try {
   const readBounded = (path: string) => {
     const stat = statSync(path);
     if (!stat.isFile() || stat.size > 8_000_000) throw new Error("invalid_input_file");
-    return readFileSync(path, "utf8");
+    const bytes = readFileSync(path);
+    if (bytes.byteLength > 8_000_000) throw new Error("invalid_input_file");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   };
   const report = scoreSemanticBenchmark(readBounded(goldPath), readBounded(predictionPath), partition);
   process.stdout.write(JSON.stringify(report, null, 2) + "\n");

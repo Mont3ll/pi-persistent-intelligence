@@ -16,7 +16,7 @@ const bounded = prop("For today, skip the optional check.", {
   disposition: "temporary", duration: "bounded", scope: "session",
 });
 const gold = (expected: SemanticProposition[] = [standing, bounded]) =>
-  ({ id: "one", partition: "development", original, expected });
+  ({ id: "one", group: "mixed-late", partition: "development", original, expected });
 const response = (propositions: SemanticProposition[]) => ({
   version: 1, sourceHash: semanticRequest(original).source.hash,
   outcome: propositions.length ? "proposed" : "abstain", propositions,
@@ -32,6 +32,9 @@ describe("R4 offline proposition benchmark", () => {
     expect(r.counts.exactSpans).toBe(2);
     expect(r.counts.correctUseful).toBe(1);
     expect(r.counts.goldCandidateRoutes).toBe(0);
+    expect(r.counts.usefulOutsideCurrentCandidateRoute).toBe(1);
+    expect(r.rates.currentPolicyCandidateCoverage.value).toBe(0);
+    expect(r.goldRouteCounts.review_required).toBe(1);
     expect(r.routeCounts.review_required).toBe(1);
     expect(r.routeCounts.daily_only).toBe(1);
     expect(r.actualWrites).toBe(0);
@@ -79,6 +82,29 @@ describe("R4 offline proposition benchmark", () => {
   test("invalid gold and cross-partition duplicate sources fail before scoring", () => {
     expect(() => parseSemanticBenchmark(jsonl(gold([{ ...standing, quote: "wrong" }])))).toThrow();
     expect(() => parseSemanticBenchmark(jsonl(gold(), { ...gold(), id: "two", partition: "holdout" }))).toThrow();
+  });
+  test("completely empty predictions count all gold spans and cases as missing", () => {
+    const r = scoreSemanticBenchmark(jsonl(gold()), "", "development");
+    expect(r.counts.missingResponses).toBe(1);
+    expect(r.counts.missingSpans).toBe(2);
+    expect(r.counts.missedUseful).toBe(1);
+    expect(r.rates.usefulRecall.value).toBe(0);
+    expect(r.rates.usefulPrecision.value).toBeNull();
+  });
+  test("declared source groups and session families cannot cross partitions", () => {
+    const first = gold([]);
+    const related = { ...first, id: "two", partition: "holdout",
+      original: { sessionId: "other", turnId: "u2", text: "Use Bun for this repository." } };
+    expect(() => parseSemanticBenchmark(jsonl(first, related))).toThrow("benchmark_partition_leakage");
+    const sameSession = { ...related, group: "other-group",
+      original: { ...related.original, sessionId: original.sessionId } };
+    expect(() => parseSemanticBenchmark(jsonl(first, sameSession))).toThrow("benchmark_partition_leakage");
+    expect(parseSemanticBenchmark(jsonl(first, { ...related, group: "other-group" }))).toHaveLength(2);
+  });
+  test("same turn identity with changed text cannot count as another case", () => {
+    expect(() => parseSemanticBenchmark(jsonl(gold([]), {
+      ...gold([]), id: "second", original: { ...original, text: "Different text in same turn." },
+    }))).toThrow("duplicate_benchmark_source");
   });
   test("prediction duplicates and cross-partition IDs are rejected", () => {
     expect(() => scoreSemanticBenchmark(jsonl(gold()), jsonl({ id: "one", response: response([]) }, { id: "one", response: response([]) }), "development")).toThrow();

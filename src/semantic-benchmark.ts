@@ -3,7 +3,7 @@ import { semanticRequest, validateSemanticProposal, type OriginalTurn, type Sema
 import { planSemanticCapture } from "./semantic-capture-plan";
 
 type Partition = "development" | "holdout";
-type Gold = { id: string; partition: Partition; original: OriginalTurn; expected: readonly SemanticProposition[] };
+type Gold = { id: string; group: string; partition: Partition; original: OriginalTurn; expected: readonly SemanticProposition[] };
 type Prediction = { id: string; response: unknown };
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -19,12 +19,12 @@ const sameSpan = (a: SemanticProposition, b: SemanticProposition) =>
 const sameLabels = (a: SemanticProposition, b: SemanticProposition) =>
   fields.every(field => a[field] === b[field]);
 
-function rows(raw: string): unknown[] {
+function rows(raw: string, allowEmpty = false): unknown[] {
   if (Buffer.byteLength(raw) > 8_000_000) throw new Error("benchmark_file_too_large");
   let parsed: unknown[];
   try { parsed = raw.split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line) as unknown); }
   catch { throw new Error("invalid_benchmark_json"); }
-  if (!parsed.length || parsed.length > 1000) throw new Error("invalid_benchmark_count");
+  if ((!allowEmpty && !parsed.length) || parsed.length > 1000) throw new Error("invalid_benchmark_count");
   return parsed;
 }
 
@@ -35,8 +35,11 @@ function rows(raw: string): unknown[] {
 export function parseSemanticBenchmark(raw: string): Gold[] {
   const ids = new Set<string>();
   const sources = new Set<string>();
+  const turns = new Set<string>();
+  const groupPartitions = new Map<string, Partition>();
+  const sessionPartitions = new Map<string, Partition>();
   return rows(raw).map(value => {
-    if (!isObject(value) || !nonempty(value.id)
+    if (!isObject(value) || !nonempty(value.id) || !nonempty(value.group)
       || (value.partition !== "development" && value.partition !== "holdout")
       || !isObject(value.original) || !nonempty(value.original.sessionId)
       || !nonempty(value.original.turnId) || typeof value.original.text !== "string"
@@ -48,20 +51,32 @@ export function parseSemanticBenchmark(raw: string): Gold[] {
     const request = semanticRequest(original);
     // Exact source duplicates, including across partitions, are not independent cases.
     // Paraphrase leakage still requires external adjudication.
-    if (ids.has(value.id) || sources.has(request.source.hash)) throw new Error("duplicate_benchmark_source");
+    const turnIdentity = JSON.stringify([original.sessionId, original.turnId]);
+    if (ids.has(value.id) || sources.has(request.source.hash) || turns.has(turnIdentity))
+      throw new Error("duplicate_benchmark_source");
+    // Declared related-example groups and session families cannot cross splits.
+    // Independently assigned groups are still required to avoid paraphrase leakage.
+    const groupPartition = groupPartitions.get(value.group);
+    const sessionPartition = sessionPartitions.get(original.sessionId);
+    if ((groupPartition && groupPartition !== value.partition)
+      || (sessionPartition && sessionPartition !== value.partition))
+      throw new Error("benchmark_partition_leakage");
+    groupPartitions.set(value.group, value.partition);
+    sessionPartitions.set(original.sessionId, value.partition);
     ids.add(value.id);
     sources.add(request.source.hash);
+    turns.add(turnIdentity);
     const reviewed = value.expected.length ? validateSemanticProposal(request, {
       version: 1, sourceHash: request.source.hash, outcome: "proposed", propositions: value.expected,
     }) : undefined;
     if (reviewed && reviewed.status !== "proposal_only") throw new Error("invalid_benchmark_gold_spans");
-    return { id: value.id, partition: value.partition, original,
+    return { id: value.id, group: value.group, partition: value.partition, original,
       expected: reviewed?.status === "proposal_only" ? reviewed.result.propositions : [] };
   });
 }
 function parsePredictions(raw: string): Map<string, Prediction> {
   const result = new Map<string, Prediction>();
-  for (const value of rows(raw)) {
+  for (const value of rows(raw, true)) {
     if (!isObject(value) || !nonempty(value.id) || !Object.hasOwn(value, "response")
       || result.has(value.id)) throw new Error("invalid_or_duplicate_benchmark_prediction");
     result.set(value.id, { id: value.id, response: value.response });
@@ -91,10 +106,12 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
     predictedDurable: 0, unsupportedDurable: 0,
     goldCandidateRoutes: 0, predictedCandidateRoutes: 0, correctCandidateRoutes: 0,
     unsupportedCandidateRoutes: 0, missedCandidateRoutes: 0,
+    usefulOutsideCurrentCandidateRoute: 0,
   };
   const labelCorrect = { disposition: 0, endorsement: 0, duration: 0, scope: 0 };
   const labelConfusion: Record<string, number> = {};
   const routeCounts: Record<string, number> = {};
+  const goldRouteCounts: Record<string, number> = {};
   const reasons: Record<string, number> = {};
   const bump = (target: Record<string, number>, key: string) => { target[key] = (target[key] ?? 0) + 1; };
   for (const row of gold) {
@@ -149,6 +166,7 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
     const actualRoutes = actualPlan.entries.filter(e => e.route === "durable_candidate");
     counts.goldCandidateRoutes += expectedRoutes.length;
     counts.predictedCandidateRoutes += actualRoutes.length;
+    for (const entry of expectedPlan.entries) bump(goldRouteCounts, entry.route);
     for (const entry of actualPlan.entries) bump(routeCounts, entry.route);
     for (const entry of actualRoutes) {
       if (expectedRoutes.some(g => g.start === entry.start && g.end === entry.end)) counts.correctCandidateRoutes++;
@@ -157,11 +175,12 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
   }
   counts.missedUseful = counts.expectedUseful - counts.correctUseful;
   counts.missedCandidateRoutes = counts.goldCandidateRoutes - counts.correctCandidateRoutes;
+  counts.usefulOutsideCurrentCandidateRoute = counts.expectedUseful - counts.goldCandidateRoutes;
   return {
     schema: "r4-proposition-score-v1", partition,
     goldSha256: sha(goldRaw), predictionSha256: sha(predictionRaw),
     readOnly: true, modelCalls: 0, actualWrites: 0,
-    counts, labelCorrect, labelConfusion, routeCounts, reasons,
+    counts, labelCorrect, labelConfusion, routeCounts, goldRouteCounts, reasons,
     rates: {
       extractionPrecision: fraction(counts.exactSpans, counts.predictedSpans),
       extractionRecall: fraction(counts.exactSpans, counts.goldSpans),
@@ -169,6 +188,7 @@ export function scoreSemanticBenchmark(goldRaw: string, predictionRaw: string, p
       usefulPrecision: fraction(counts.correctUseful, counts.predictedUseful),
       usefulRecall: fraction(counts.correctUseful, counts.expectedUseful),
       candidateRouteRecall: fraction(counts.correctCandidateRoutes, counts.goldCandidateRoutes),
+      currentPolicyCandidateCoverage: fraction(counts.goldCandidateRoutes, counts.expectedUseful),
     },
   };
 }
