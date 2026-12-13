@@ -34,6 +34,9 @@ describe("canonical context offline benchmark",()=>{
     expect(report.counts.correctRelations).toBe(0);
     expect(report.counts.falseHold).toBe(4);
     expect(report.counts.correctHold).toBe(8);
+    expect(report.counts.validCorrectHold).toBe(0);
+    expect(report.counts.fallbackHolds).toBe(12);
+    expect(report.rates.responseCoverage.value).toBe(0);
     expect(report.counts.missedConflictRelations).toBe(3);
   });
   test("invalid response distinguished from missing; group leakage and duplicates rejected",()=>{

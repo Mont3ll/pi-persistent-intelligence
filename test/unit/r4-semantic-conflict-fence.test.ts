@@ -17,7 +17,7 @@ import { issueSemanticAutoPermit } from "../../src/semantic-auto-permit";
 import { applyPatch } from "../../src/patch";
 import { readCanonicalGeneration } from "../../src/governance-generation";
 import { listCandidates, replaceCandidates } from "../../src/inbox";
-import { loadActiveRecords, unsafeAddMemoryRecord } from "../../src/store";
+import { loadActiveRecords, unsafeAddMemoryRecord, unsafeUpdateMemoryRecord } from "../../src/store";
 import { matchCandidateToRecords } from "../../src/matching";
 import type { CaptureCandidate, MemoryPatch, MemoryRecord } from "../../src/types";
 
@@ -250,6 +250,28 @@ describe("R4 semantic auto conflict and proposal generation fencing", () => {
       for (let i = 0; i < 47; i++) unsafeAddMemoryRecord(f.root, { ...template, id: "mem_inventory_" + i });
       expect((await assessCanonicalContext(f.root, candidate, 1, adapter)).reason).toBe("context_limit");
       expect(calls).toBe(0);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("serialized byte bound and same-generation snapshot mutation fail closed", async () => {
+    const f = setup();
+    try {
+      const candidate = seedCandidate(f);
+      ownerWrite(f, "mem_context_bytes", "Use concise headings.", false, { type: "global" });
+      const id = "mem_context_bytes";
+      const original = loadActiveRecords(f.root)[0]!;
+      // Fixture-only store corruption/recovery simulation, not a governed transaction.
+      unsafeUpdateMemoryRecord(f.root, id, r => ({ ...r, known_exceptions: ["界".repeat(17000)] }));
+      let calls = 0;
+      const decision = await assessCanonicalContext(f.root, candidate, 1, { assess: async () => { calls++; return ""; } });
+      expect(decision.reason).toBe("context_limit");
+      expect(calls).toBe(0);
+      unsafeUpdateMemoryRecord(f.root, id, () => original);
+      const changed = await assessCanonicalContext(f.root, candidate, 1, { assess: async req => {
+        unsafeUpdateMemoryRecord(f.root, id, r => ({ ...r, known_exceptions: ["owner-approved exception"] }));
+        return JSON.stringify({ version: 1, contextHash: req.contextHash, relations: [{ ref:"r1", relation:"unrelated" }] });
+      } });
+      expect(changed.reason).toBe("context_changed");
+      expect(readCanonicalGeneration(f.root)).toBe(1);
     } finally { rmSync(f.tmp, { recursive: true, force: true }); }
   });
   test("deadline holds and signals adapter without retry", async () => {

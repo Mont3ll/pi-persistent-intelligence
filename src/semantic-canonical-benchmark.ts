@@ -70,7 +70,8 @@ export function scoreCanonicalBenchmark(gold: string, predictions: string, parti
     responses.set(row.id, row.response);
   }
   const counts = { cases: cases.length, comparisons: 0, correctRelations: 0, missingResponses: 0,
-    invalidResponses: 0, goldHold: 0, goldClear: 0, correctHold: 0, correctClear: 0, unsafeClear: 0, falseHold: 0,
+    invalidResponses: 0, validResponses: 0, fallbackHolds: 0, validCorrectHold: 0,
+    goldHold: 0, goldClear: 0, correctHold: 0, correctClear: 0, unsafeClear: 0, falseHold: 0,
     goldConflictRelations: 0, missedConflictRelations: 0 };
   const confusion: Record<string,number> = {};
   for (const row of cases) {
@@ -78,9 +79,11 @@ export function scoreCanonicalBenchmark(gold: string, predictions: string, parti
     const actual = missing ? null : validateCanonicalRelations(row.request, responses.get(row.id));
     if (missing) counts.missingResponses++;
     else if (!actual) counts.invalidResponses++;
+    else counts.validResponses++;
+    if (!actual) counts.fallbackHolds++;
     const goldHold = row.expected.some(label => label !== "unrelated");
     const predictedHold = !actual || actual.some(label => label.relation !== "unrelated");
-    if (goldHold) { counts.goldHold++; if (predictedHold) counts.correctHold++; else counts.unsafeClear++; }
+    if (goldHold) { counts.goldHold++; if (predictedHold) { counts.correctHold++; if (actual) counts.validCorrectHold++; } else counts.unsafeClear++; }
     else { counts.goldClear++; if (predictedHold) counts.falseHold++; else counts.correctClear++; }
     const map = new Map(actual?.map(label => [label.ref,label.relation]));
     row.expected.forEach((expected,i) => {
@@ -95,7 +98,7 @@ export function scoreCanonicalBenchmark(gold: string, predictions: string, parti
   const rate = (numerator:number, denominator:number) => ({ numerator, denominator, value: denominator ? numerator/denominator : null });
   return { schema: "r4-canonical-relation-score-v1", partition, goldSha256: hash(gold),
     predictionSha256: hash(predictions), counts, confusion, readOnly: true, modelCalls: 0, actualWrites: 0,
-    rates: { relationAccuracy: rate(counts.correctRelations, counts.comparisons),
+    rates: { responseCoverage: rate(counts.validResponses, counts.cases), relationAccuracy: rate(counts.correctRelations, counts.comparisons),
       unsafeClear: rate(counts.unsafeClear, counts.goldHold), falseHold: rate(counts.falseHold, counts.goldClear),
       conflictMiss: rate(counts.missedConflictRelations, counts.goldConflictRelations) } };
 }
