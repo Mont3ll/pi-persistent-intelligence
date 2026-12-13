@@ -68,7 +68,9 @@ export function issueSemanticAutoPermit(input: {
     || op.record.statement !== first.entries[0]!.quote
     || op.record.scope.type !== "project" || op.record.scope.project !== projectId
     || op.candidate_id !== candidate.id || !candidate.id.startsWith("cap_sem_")
+    || candidate.id.startsWith("cap_sem_global_")
     || candidate.capture_source?.version !== 2
+    || candidate.capture_source.global_origin_project_id !== undefined
     || candidate.capture_source.session_id !== original.sessionId
     || candidate.capture_source.turn_id !== original.turnId
     || candidate.capture_source.original_message_sha256 !== hash

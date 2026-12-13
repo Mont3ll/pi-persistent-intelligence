@@ -60,6 +60,21 @@ export function isMixedSemanticReviewCandidate(plan: SemanticCapturePlan, entry:
     && entry.automaticPromotionAuthorized === false;
 }
 
+/** Global accrual never implies automatic authority or a project downgrade. */
+export function isGlobalSemanticReviewCandidate(plan: SemanticCapturePlan, entry: SemanticCaptureEntry): boolean {
+  return plan.outcome === "proposed" && entry.route === "review_required"
+    && entry.reason === "global_requires_review" && entry.projectId === undefined
+    && entry.quote.length > 0 && entry.quote.length <= 300
+    && entry.automaticPromotionAuthorized === false;
+}
+
+export const SEMANTIC_GLOBAL_CAPTURE_CLASSIFICATION = Object.freeze({
+  tags: Object.freeze(["capture", "user_preference", "semantic-proposition"]),
+  ruleType: "convention" as const,
+  captureIntent: "user_preference" as const,
+  memoryKind: "instruction" as const,
+});
+
 /** Classification is fixed by the narrow source-v2 project lane, not by
  * editable inbox fields or the assessor. Keep capture and automatic policy
  * on the same versioned definition. */
