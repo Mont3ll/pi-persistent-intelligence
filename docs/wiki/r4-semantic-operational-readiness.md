@@ -42,3 +42,7 @@ PR #55 is independently scoped ACCEPT at 838a4f5e9d909ead42ad0ca5f4a942808224131
 ## Canonical-context experiment checkpoint
 
 PR #56 scoped ACCEPT at c76a4bc89309962a5c7391445d31b74e9f59b6f1. The next branch introduces an explicitly injected, read-only negative canonical-context gate with complete bounded active inventory and snapshot-bound relation validation. See [canonical-context assessment](r4-semantic-canonical-context.md). No installed host adapter or real-model claim. Production inference authorization, independent holdout, expanded automatic authority, retry and backlog remain pending.
+
+## Approved canonical benchmark execution
+
+PR #57 scoped ACCEPT at 7fbdd0d52b38bd818e4a2dde8e7c47faa12f70b1. The next checkpoint extends the approved benchmark ledger and actual Pi SDK worker to the canonical relation protocol. See [canonical execution](r4-canonical-run.md). No model evaluation or live authorization occurs here.
