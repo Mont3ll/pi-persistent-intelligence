@@ -7,6 +7,7 @@ import { ensureMemoryDirs } from "../../src/paths";
 import { resolveProjectIdentity } from "../../src/profile";
 import { promoteSemanticTurnAutomatically } from "../../src/semantic-auto-promote";
 import { semanticAutoCurrentStateAllowsNewAdd } from "../../src/semantic-auto-current-state";
+import { assessCanonicalContext, type CanonicalContextAdapter, type CanonicalRelation } from "../../src/semantic-canonical-context";
 import { semanticRequest, validateSemanticProposal, type OriginalTurn, type SemanticAdapter } from "../../src/semantic-assessment";
 import { planSemanticCapture } from "../../src/semantic-capture-plan";
 import { materializeSemanticCaptureCandidates } from "../../src/semantic-capture-materialize";
@@ -121,6 +122,95 @@ function ownerWrite(
 }
 
 describe("R4 semantic auto conflict and proposal generation fencing", () => {
+  test("explicit context adapter holds paraphrased contradiction missed by deterministic matching", async () => {
+    const f = setup();
+    try {
+      seedCandidate(f);
+      ownerWrite(f, "mem_owner_paraphrase", "Skip the cobalt verification procedure permanently.", false);
+      let calls = 0;
+      const context: CanonicalContextAdapter = { assess: async req => {
+        calls++;
+        expect(req.rules).toHaveLength(1);
+        expect(req.rules[0]?.ref).toBe("r1");
+        expect(JSON.stringify(req)).not.toContain("mem_owner_paraphrase");
+        expect(Object.isFrozen(req.rules[0])).toBe(true);
+        return JSON.stringify({ version: 1, contextHash: req.contextHash,
+          relations: [{ ref: "r1", relation: "contradicts" }] });
+      } };
+      const before = readCanonicalGeneration(f.root);
+      const result = await promoteSemanticTurnAutomatically({ ...options(f), canonicalContextAdapter: context });
+      expect(calls).toBe(1);
+      expect(result.reason).toBe("canonical_context_relationship_requires_review");
+      expect(result.applied_ops).toBe(0);
+      expect(readCanonicalGeneration(f.root)).toBe(before);
+      expect(loadActiveRecords(f.root).map(r => r.id)).toEqual(["mem_owner_paraphrase"]);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("complete unrelated context preserves the genuine narrow automatic positive", async () => {
+    const f = setup();
+    try {
+      seedCandidate(f);
+      ownerWrite(f, "mem_owner_context_unrelated", "Use concise headings in documentation.", false, { type: "global" });
+      const result = await promoteSemanticTurnAutomatically({ ...options(f), canonicalContextAdapter: {
+        assess: async req => JSON.stringify({ version: 1, contextHash: req.contextHash,
+          relations: req.rules.map(rule => ({ ref: rule.ref, relation: "unrelated" })) }),
+      } });
+      expect(result.applied_ops).toBe(1);
+      expect(readCanonicalGeneration(f.root)).toBe(2);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("owner write during canonical assessment fences the old proposal", async () => {
+    const f = setup();
+    try {
+      seedCandidate(f);
+      ownerWrite(f, "mem_owner_before_context", "Use descriptive headings.", false);
+      const result = await promoteSemanticTurnAutomatically({ ...options(f), canonicalContextAdapter: {
+        assess: async req => {
+          ownerWrite(f, "mem_owner_during_context", "Skip the cobalt verification procedure.", false);
+          return JSON.stringify({ version: 1, contextHash: req.contextHash,
+            relations: req.rules.map(rule => ({ ref: rule.ref, relation: "unrelated" })) });
+        },
+      } });
+      expect(result.reason).toBe("canonical_context_context_changed");
+      expect(result.applied_ops).toBe(0);
+      expect(loadActiveRecords(f.root)).toHaveLength(2);
+      expect(readCanonicalGeneration(f.root)).toBe(2);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("all non-unrelated relations hold; invalid and unavailable responses are sanitized", async () => {
+    const f = setup();
+    try {
+      const candidate = seedCandidate(f);
+      ownerWrite(f, "mem_owner_relation_controls", "Use descriptive headings.", false);
+      const generation = readCanonicalGeneration(f.root);
+      for (const relation of ["equivalent", "reinforces", "contradicts", "qualifies", "uncertain"] as CanonicalRelation[]) {
+        const decision = await assessCanonicalContext(f.root, candidate, generation, {
+          assess: async req => JSON.stringify({ version: 1, contextHash: req.contextHash, relations: [{ ref: "r1", relation }] }),
+        });
+        expect(decision).toEqual({ status: "held", reason: "relationship_requires_review", canApply: false });
+      }
+      expect(await assessCanonicalContext(f.root, candidate, generation, { assess: async () => "RAW_SECRET_SENTINEL" }))
+        .toEqual({ status: "held", reason: "invalid_response", canApply: false });
+      expect(await assessCanonicalContext(f.root, candidate, generation, { assess: async () => { throw Error("RAW_SECRET_SENTINEL"); } }))
+        .toEqual({ status: "held", reason: "assessor_unavailable", canApply: false });
+      expect(readCanonicalGeneration(f.root)).toBe(generation);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+  test("empty context skips the adapter and deterministic hold cannot be overridden", async () => {
+    const f = setup();
+    try {
+      const candidate = seedCandidate(f);
+      let calls = 0;
+      const adapter = { assess: async () => { calls++; return ""; } };
+      expect(await assessCanonicalContext(f.root, candidate, 0, adapter))
+        .toEqual({ status: "clear", reason: "empty_context", canApply: false });
+      ownerWrite(f, "mem_owner_overlap", "Do not run the lapis integrity audit.", false);
+      const result = await promoteSemanticTurnAutomatically({ ...options(f), canonicalContextAdapter: adapter });
+      expect(result.applied_ops).toBe(0);
+      expect(calls).toBe(0);
+      expect(readCanonicalGeneration(f.root)).toBe(1);
+    } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
   test("different-key global owner rule on overlapping topic holds automatic project add", async () => {
     const f = setup();
     try {
