@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseSemanticBenchmark, scoreSemanticBenchmark } from "./semantic-benchmark";
-import { semanticRequest, validateSemanticProposal, type SemanticAdapter, type SemanticRequest } from "./semantic-assessment";
+import { semanticRequest, validateSemanticProposal, type SemanticDiagnostic, type SemanticAdapter, type SemanticRequest } from "./semantic-assessment";
 
 import { prepareCanonicalBenchmark, scoreCanonicalBenchmark } from "./semantic-canonical-benchmark";
 import type { CanonicalContextRequest } from "./semantic-canonical-context";
@@ -204,11 +204,23 @@ async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof plan
     const started = performance.now();
     let raw: unknown;
     let telemetry: ReturnType<typeof readSubscriptionResult>["telemetry"] | undefined;
+    let diagnostic:SemanticDiagnostic|undefined;
+    let sanitized:Sanitized;
     try {
       raw = await adapter.assess(item.request);
       if (manifest.mode === "subscription") {
         const verified = readSubscriptionResult(raw);
-        raw = verified.response; telemetry = verified.telemetry;
+        raw = verified.response; telemetry = verified.telemetry; diagnostic=verified.diagnostic;
+      }
+      sanitized=sanitize(item.request,raw);
+      // Diagnostic is advisory; no label can authorize a response that the
+      // unchanged strict scorer/validator rejects. Reject contradictory
+      // metadata rather than journaling it as a genuine worker observation.
+      if(diagnostic!==undefined) {
+        const expected=diagnostic==="accepted"?"proposal_only":
+          diagnostic==="model_abstained"?"model_abstained":"invalid_response";
+        if(manifest.protocol!=="propositions"||sanitized.state!==expected)
+          throw new Error("inconsistent_proposition_diagnostic");
       }
     }
     catch {
@@ -216,7 +228,7 @@ async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof plan
       appendDurable(journal, { attempt: attempted, state: "transport_failed", elapsedMs: Math.max(0, performance.now() - started) });
       break;
     }
-    const {response,state} = sanitize(item.request, raw);
+    const {response,state} = sanitized;
     if (state === "model_abstained") modelAbstentions++;
     else if (state === "invalid_response") invalidResponses++;
     // Only validator-detached source-bound proposals, a valid abstention,
@@ -224,7 +236,8 @@ async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof plan
     const prediction = { id: item.id, response };
     appendDurable(predictionPath, prediction);
     predictions.push(JSON.stringify(prediction) + "\n");
-    appendDurable(journal, { attempt: attempted, state, ...(telemetry ? { telemetry } : {}), elapsedMs: Math.max(0, performance.now() - started) });
+    appendDurable(journal, { attempt: attempted, state, ...(telemetry ? { telemetry } : {}),
+      ...(diagnostic!==undefined?{diagnostic}:{}), elapsedMs: Math.max(0, performance.now() - started) });
   }
   const report = {
     ...summary, attempted, transportFailures, invalidResponses, modelAbstentions,

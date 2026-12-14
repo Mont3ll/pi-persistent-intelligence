@@ -18,7 +18,7 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateSemanticProposal, type SemanticRequest } from "../src/semantic-assessment";
+import { inspectSemanticProposal, type SemanticDiagnostic, type SemanticRequest } from "../src/semantic-assessment";
 import { assertSuccessfulSemanticCompletion } from "../src/semantic-completion";
 import { parseCanonicalWorkerRequest, sanitizeCanonicalResponse } from "../src/semantic-canonical-wire";
 import { CANONICAL_CONTEXT_MAX_BYTES } from "../src/semantic-canonical-context";
@@ -192,13 +192,16 @@ async function run(): Promise<void> {
     catch { throw new Error("invalid_model_json"); }
     // Validate and detach subscription output before it crosses the worker
     // boundary. Invalid envelopes are scored as invalid, not emitted raw.
+    let diagnostic:SemanticDiagnostic|undefined;
     if(subscription){
       const request=parseSubscriptionPropositionRequest(parsed);
-      const review=validateSemanticProposal(request,output);
+      const inspected=inspectSemanticProposal(request,output);
+      const review=inspected.review;
+      diagnostic=inspected.diagnostic;
       output=review.status==="proposal_only"?review.result:review.reason==="model_abstained"
         ?{version:1,sourceHash:request.source.hash,outcome:"abstain",propositions:[]}:{};
     }
-    if(subscription)process.stdout.write(JSON.stringify({response:output,telemetry}) + "\n");
+    if(subscription)process.stdout.write(JSON.stringify({response:output,telemetry,diagnostic}) + "\n");
     else process.stdout.write(JSON.stringify(output) + "\n");
   } finally {
     if (deadline) clearTimeout(deadline);
