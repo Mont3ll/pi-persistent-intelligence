@@ -4,7 +4,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createHash} from "node:crypto";
 import {zstdCompressSync} from "node:zlib";
-import {semanticRequest} from "../../src/semantic-assessment";
+import {semanticRequest,inspectQuoteSemanticProposal} from "../../src/semantic-assessment";
 import {SUBSCRIPTION_PROVIDER,SUBSCRIPTION_MODEL,SUBSCRIPTION_API,SUBSCRIPTION_BASE,SUBSCRIPTION_ENDPOINT,
   subscriptionCredentials,assertSubscriptionModel,installSubscriptionFetchGuard,subscriptionTelemetry,readSubscriptionResult,parseSubscriptionPropositionRequest,SUBSCRIPTION_WIRE_MAX_BYTES}
   from "../../src/semantic-subscription";
@@ -43,6 +43,32 @@ describe("subscription-only assessment boundary",()=>{
      {declaredDestination:"https://api.openai.com/v1"},{usagePolicy:"credits"}])
     expect(()=>prepareSubscriptionPropositionRun(JSON.stringify({...f.manifest,...patch}),gold)).toThrow();
    expect(readdirSync(f.root)).toEqual(["auth.json"]);
+  }finally{f.close();}
+ });
+ test("quote protocol has separate explicit request and approval identity",async()=>{
+  const f=fixture();try{
+   const desc=describeSubscriptionPropositionRun(gold,"development",true);
+   expect(desc.protocol).toBe("propositions-quote-v1");
+   expect(desc.requestSetSha256).not.toBe(f.manifest.requestSetSha256);
+   const raw=JSON.stringify({...f.manifest,protocol:desc.protocol,requestSetSha256:desc.requestSetSha256});
+   expect(()=>prepareSubscriptionPropositionRun(raw,gold)).toThrow();
+   expect(()=>prepareSubscriptionPropositionRun(f.raw,gold,true)).toThrow();
+   expect(()=>prepareSubscriptionPropositionRun(JSON.stringify({...f.manifest,protocol:desc.protocol}),gold,true)).toThrow();
+   expect(prepareSubscriptionPropositionRun(raw,gold,true).fingerprint).toBe(sha(raw));
+   const req=semanticRequest({sessionId:"benchmark-session",turnId:"case-1",text},"quotes");
+   expect(parseSubscriptionPropositionRequest(req,true)).toEqual(req);
+   expect(()=>parseSubscriptionPropositionRequest(req)).toThrow();
+   expect(()=>parseSubscriptionPropositionRequest(semanticRequest(req.source),true)).toThrow();
+   const {mkdirSync}=await import("node:fs");mkdirSync(f.ledger,{mode:0o700});
+   const out=await runApprovedSubscriptionPropositionRun({manifestRaw:raw,goldRaw:gold,approvedFingerprint:sha(raw),
+    createAdapter:()=>({assess:async request=>{
+     const {start,end,...quote}=prop;
+     const result=inspectQuoteSemanticProposal(request,{version:1,sourceHash:request.source.hash,outcome:"proposed",propositions:[quote]});
+     if(result.review.status!=="proposal_only")throw Error("fixture_rejected");
+     return {response:result.review.result,diagnostic:result.diagnostic,telemetry:subscriptionTelemetry(message)};
+    }})},true);
+   expect(out.complete).toBe(true);expect(out.scoring.counts.correctUseful).toBe(1);
+   expect(JSON.parse(readFileSync(join(f.ledger,sha(raw),"predictions.jsonl"),"utf8")).response.propositions).toEqual([prop]);
   }finally{f.close();}
  });
  test("read-only provider-scoped OAuth storage refuses expiry, API keys, and write callbacks",async()=>{
