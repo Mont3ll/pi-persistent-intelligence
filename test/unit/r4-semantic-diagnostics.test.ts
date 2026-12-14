@@ -6,6 +6,23 @@ const prop={start:0,end:8,quote:"Use Bun.",disposition:"durable",endorsement:"di
 const envelope={version:1,sourceHash:req.source.hash,outcome:"proposed",propositions:[prop]};
 const withProp=(p:unknown)=>({...envelope,propositions:[p]});
 describe("semantic diagnostics preserve strict validation",()=>{
+ test("request explicitly describes the exact existing response contract",()=>{
+  const instructions=req.instructions;
+  expect(instructions).toContain("only these four keys: version, sourceHash, outcome, propositions.");
+  expect(instructions).toContain("version must be the number 1; sourceHash must copy source.hash exactly.");
+  expect(instructions).toContain('outcome must be exactly "proposed" or "abstain".');
+  expect(instructions).toContain('Use "proposed" for 1 to 12 propositions; use "abstain" with an empty propositions array.');
+  expect(instructions).toContain("exactly these seven keys: start, end, quote, disposition, endorsement, duration, scope.");
+  expect(instructions).toContain("exact UTF-16 [start,end) source spans.");
+  expect(instructions).toContain("Source hashes do not prove endorsement.");
+  expect(inspectSemanticProposal(req,envelope).diagnostic).toBe("accepted");
+  expect(inspectSemanticProposal(req,{...envelope,outcome:"abstain",propositions:[]}).diagnostic).toBe("model_abstained");
+  const {outcome:_,...missingOutcome}=envelope;
+  for(const raw of [missingOutcome,{...envelope,outcome:"durable"},{...envelope,outcome:"PROPOSED"},{...envelope,outcome:true}]){
+   expect(inspectSemanticProposal(req,raw).diagnostic).toBe("envelope_outcome");
+   expect(validateSemanticProposal(req,raw)).toEqual({status:"abstain",reason:"invalid_envelope",canApply:false});
+  }
+ });
  test("valid proposal, explicit abstention, unknown anchor and legacy shape",()=>{
   const valid=inspectSemanticProposal(req,envelope);
   expect(valid.diagnostic).toBe("accepted");expect(valid.review.status).toBe("proposal_only");
