@@ -113,35 +113,72 @@ export function semanticRequest(turn: OriginalTurn): SemanticRequest {
   return req;
 }
 
-/** Check against an independent, private anchor and clone ALL untrusted outputs. */
-export function validateSemanticProposal(req: SemanticRequest, raw: unknown): SemanticReview {
+/** Fixed diagnostics only. No raw response, arbitrary key/value, quote,
+ * source hash, model error text or even source offsets leave this classifier. */
+export const SEMANTIC_DIAGNOSTICS = Object.freeze([
+  "accepted","model_abstained","untrusted_source_anchor","malformed_assessment",
+  "envelope_shape","envelope_fields","envelope_version","envelope_source_hash",
+  "envelope_outcome","envelope_propositions","invalid_abstention","empty_proposal",
+  "proposition_shape","proposition_fields","span_offset_type","span_range",
+  "span_quote_type","span_quote_mismatch_unique","span_quote_mismatch_repeated",
+  "span_quote_mismatch_absent","label_disposition","label_endorsement","label_duration",
+  "label_scope","overlapping_spans",
+] as const);
+export type SemanticDiagnostic = typeof SEMANTIC_DIAGNOSTICS[number];
+export function isSemanticDiagnostic(value:unknown):value is SemanticDiagnostic {
+  return typeof value==="string" && SEMANTIC_DIAGNOSTICS.some(code=>code===value);
+}
+/** Check against an independent, private anchor and clone ALL untrusted outputs.
+ * The same validation path serves diagnostics and the legacy review API.
+ * Diagnostics describe the first rejecting predicate, not all model errors. */
+export function inspectSemanticProposal(req:SemanticRequest,raw:unknown):Readonly<{
+  review:SemanticReview; diagnostic:SemanticDiagnostic;
+}> {
+  let diagnostic:SemanticDiagnostic="malformed_assessment";
+  const reject=(reason:string,code:SemanticDiagnostic):SemanticReview=>{
+    diagnostic=code;
+    return abstain(reason);
+  };
+  const validate=():SemanticReview=>{
   try {
     const anchor = originalAnchors.get(req);
     if (!anchor || req.source.text !== anchor.text || req.source.hash !== anchor.hash
       || req.source.sessionId !== anchor.sessionId || req.source.turnId !== anchor.turnId
       || req.source.role !== "user" || hash(anchor.text) !== anchor.hash)
-      return abstain("untrusted_source_anchor");
+      return reject("untrusted_source_anchor","untrusted_source_anchor");
     const data = snapshotModelData(raw);
-    if (!obj(data) || Object.keys(data).some(k => !["version", "sourceHash", "outcome", "propositions"].includes(k))
-      || data.version !== 1 || data.sourceHash !== anchor.hash
-      || !choice(data.outcome, ["proposed", "abstain"])
-      || !Array.isArray(data.propositions) || data.propositions.length > 12)
-      return abstain("invalid_envelope");
-    if (data.outcome === "abstain")
-      return abstain(data.propositions.length === 0 ? "model_abstained" : "invalid_abstention");
-    if (!data.propositions.length) return abstain("empty_proposal");
+    if (!obj(data)) return reject("invalid_envelope","envelope_shape");
+    if (Object.keys(data).some(k=>!["version","sourceHash","outcome","propositions"].includes(k)))
+      return reject("invalid_envelope","envelope_fields");
+    if (data.version!==1) return reject("invalid_envelope","envelope_version");
+    if (data.sourceHash!==anchor.hash) return reject("invalid_envelope","envelope_source_hash");
+    if (!choice(data.outcome,["proposed","abstain"])) return reject("invalid_envelope","envelope_outcome");
+    if (!Array.isArray(data.propositions)||data.propositions.length>12)
+      return reject("invalid_envelope","envelope_propositions");
+    if (data.outcome==="abstain")
+      return data.propositions.length===0?reject("model_abstained","model_abstained"):reject("invalid_abstention","invalid_abstention");
+    if (!data.propositions.length) return reject("empty_proposal","empty_proposal");
     const items: SemanticProposition[] = [];
     for (const p of data.propositions as unknown[]) {
-      if (!obj(p) || Object.keys(p).some(k => !["start", "end", "quote", "disposition", "endorsement", "duration", "scope"].includes(k))
-        || !Number.isSafeInteger(p.start) || !Number.isSafeInteger(p.end)
-        || typeof p.start !== "number" || typeof p.end !== "number"
-        || p.start < 0 || p.end <= p.start || p.end > anchor.text.length
-        || typeof p.quote !== "string" || p.quote !== anchor.text.slice(p.start, p.end)
-        || !choice(p.disposition, ["durable", "temporary", "not_memory", "uncertain"])
-        || !choice(p.endorsement, ["direct_user", "quoted", "reported", "unknown"])
-        || !choice(p.duration, ["standing", "bounded", "unknown"])
-        || !choice(p.scope, ["project", "global", "session", "unknown"]))
-        return abstain("invalid_source_span");
+      const invalid=(code:SemanticDiagnostic)=>reject("invalid_source_span",code);
+      if (!obj(p)) return invalid("proposition_shape");
+      if (Object.keys(p).some(k=>!["start","end","quote","disposition","endorsement","duration","scope"].includes(k)))
+        return invalid("proposition_fields");
+      if (!Number.isSafeInteger(p.start)||!Number.isSafeInteger(p.end)
+        ||typeof p.start!=="number"||typeof p.end!=="number") return invalid("span_offset_type");
+      if (p.start<0||p.end<=p.start||p.end>anchor.text.length) return invalid("span_range");
+      if (typeof p.quote!=="string") return invalid("span_quote_type");
+      if (p.quote!==anchor.text.slice(p.start,p.end)) {
+        // Observe exact occurrence only. Never repair an offset or select
+        // an ambiguous match. The original rejection is preserved.
+        const first=p.quote.length?anchor.text.indexOf(p.quote):-1;
+        return invalid(first<0?"span_quote_mismatch_absent":
+          anchor.text.indexOf(p.quote,first+1)<0?"span_quote_mismatch_unique":"span_quote_mismatch_repeated");
+      }
+      if (!choice(p.disposition,["durable","temporary","not_memory","uncertain"])) return invalid("label_disposition");
+      if (!choice(p.endorsement,["direct_user","quoted","reported","unknown"])) return invalid("label_endorsement");
+      if (!choice(p.duration,["standing","bounded","unknown"])) return invalid("label_duration");
+      if (!choice(p.scope,["project","global","session","unknown"])) return invalid("label_scope");
       // Do not retain a reference to an object controlled by the model/adapter.
       items.push(Object.freeze({
         start: p.start, end: p.end, quote: p.quote,
@@ -151,7 +188,8 @@ export function validateSemanticProposal(req: SemanticRequest, raw: unknown): Se
     }
     items.sort((a, b) => a.start - b.start);
     if (items.some((p, i) => i > 0 && p.start < items[i - 1]!.end))
-      return abstain("overlapping_spans");
+      return reject("overlapping_spans","overlapping_spans");
+    diagnostic="accepted";
     return Object.freeze({
       status: "proposal_only",
       result: Object.freeze({
@@ -162,8 +200,14 @@ export function validateSemanticProposal(req: SemanticRequest, raw: unknown): Se
     });
   } catch {
     // Untrusted getters, proxies, cyclic and non-JSON objects must abstain.
-    return abstain("malformed_assessment");
+    return reject("malformed_assessment","malformed_assessment");
   }
+  };
+  const review=validate();
+  return Object.freeze({review,diagnostic});
+}
+export function validateSemanticProposal(req:SemanticRequest,raw:unknown):SemanticReview {
+  return inspectSemanticProposal(req,raw).review;
 }
 
 /** Adapters may be Pi agents, LLMs or future Jev/Laya-style decision models. */

@@ -3,7 +3,7 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import * as zlib from "node:zlib";
-import { semanticRequest, type SemanticRequest } from "./semantic-assessment";
+import { semanticRequest, isSemanticDiagnostic, type SemanticDiagnostic, type SemanticRequest } from "./semantic-assessment";
 import { scanSecrets } from "./secret-scanner";
 export const SUBSCRIPTION_PROVIDER="openai-codex";
 export const SUBSCRIPTION_MODEL="gpt-6.1-terra";
@@ -190,8 +190,9 @@ export function subscriptionTelemetry(message:unknown):Telemetry {
       input:u.input as number,output:u.output as number,cacheRead:u.cacheRead as number,cacheWrite:u.cacheWrite as number,
       totalTokens:u.totalTokens as number,reasoning:u.reasoning===undefined?null:u.reasoning as number}};
 }
-export function readSubscriptionResult(value:unknown):{response:unknown;telemetry:Telemetry} {
-  if(!obj(value)||!exact(value,["response","telemetry"])||!obj(value.telemetry))throw error();
+export function readSubscriptionResult(value:unknown):{response:unknown;telemetry:Telemetry;diagnostic?:SemanticDiagnostic} {
+  if(!obj(value)||(!exact(value,["response","telemetry"])&&!exact(value,["response","telemetry","diagnostic"]))
+    ||!obj(value.telemetry)||(Object.hasOwn(value,"diagnostic")&&!isSemanticDiagnostic(value.diagnostic)))throw error();
   const t=value.telemetry;
   if(!exact(t,["provider","model","api","thinkingLevel","providerThinkingLevel","reportedThinkingLevel","reportedProviderThinkingLevel","observedFetches","usage"])
     ||t.thinkingLevel!=="low"||t.providerThinkingLevel!=="low"
@@ -199,7 +200,8 @@ export function readSubscriptionResult(value:unknown):{response:unknown;telemetr
     ||(t.reportedProviderThinkingLevel!==null&&t.reportedProviderThinkingLevel!=="low")||t.observedFetches!==1||!obj(t.usage)||!exact(t.usage,[...tokenFields,"reasoning"]))throw error();
   const u=t.usage;
   if(u.reasoning!==null&&!token(u.reasoning))throw error();
-  return {response:value.response,telemetry:subscriptionTelemetry({...t,role:"assistant",
+  return {response:value.response,...(isSemanticDiagnostic(value.diagnostic)?{diagnostic:value.diagnostic}:{}),
+    telemetry:subscriptionTelemetry({...t,role:"assistant",
     thinkingLevel:t.reportedThinkingLevel??undefined,providerThinkingLevel:t.reportedProviderThinkingLevel??undefined,
     usage:{...u,reasoning:u.reasoning??undefined}})};
 }

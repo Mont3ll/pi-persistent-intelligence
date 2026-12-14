@@ -166,11 +166,31 @@ describe("subscription-only assessment boundary",()=>{
   const f=fixture();try{
    const {mkdirSync}=await import("node:fs");mkdirSync(f.ledger,{mode:0o700});
    const out=await runApprovedSubscriptionPropositionRun({manifestRaw:f.raw,goldRaw:gold,approvedFingerprint:sha(f.raw),
-    createAdapter:()=>({assess:async req=>({response:{version:1,sourceHash:req.source.hash,outcome:"proposed",propositions:[prop]},telemetry:subscriptionTelemetry(message)})})});
+    createAdapter:()=>({assess:async req=>({response:{version:1,sourceHash:req.source.hash,outcome:"proposed",propositions:[prop]},telemetry:subscriptionTelemetry(message),diagnostic:"accepted"})})});
    expect(out.complete).toBe(true);expect(out.scoring.counts.correctUseful).toBe(1);
    expect(out.actualProviderSpend).toBeNull();
    const journal=readFileSync(join(f.ledger,sha(f.raw),"attempts.jsonl"),"utf8");
-   expect(journal).toContain('"providerThinkingLevel":"low"');expect(journal).not.toContain(f.credential.access);
+   expect(journal).toContain('"providerThinkingLevel":"low"');expect(journal).toContain('"diagnostic":"accepted"');expect(journal).not.toContain(f.credential.access);
+  }finally{f.close();}
+ });
+ test("invalid diagnostic is bounded, recorded separately and never scored as a proposal",async()=>{
+  const f=fixture();try{
+   const {mkdirSync}=await import("node:fs");mkdirSync(f.ledger,{mode:0o700});
+   const out=await runApprovedSubscriptionPropositionRun({manifestRaw:f.raw,goldRaw:gold,approvedFingerprint:sha(f.raw),
+    createAdapter:()=>({assess:async()=>({response:{},telemetry:subscriptionTelemetry(message),diagnostic:"span_quote_mismatch_unique"})})});
+   expect(out.complete).toBe(true);expect(out.invalidResponses).toBe(1);expect(out.scoring.counts.correctUseful).toBe(0);
+   const directory=join(f.ledger,sha(f.raw));
+   expect(readFileSync(join(directory,"attempts.jsonl"),"utf8")).toContain('"diagnostic":"span_quote_mismatch_unique"');
+   expect(JSON.parse(readFileSync(join(directory,"predictions.jsonl"),"utf8")).response).toEqual({});
+   expect(()=>readSubscriptionResult({response:{},telemetry:subscriptionTelemetry(message),diagnostic:"SYNTHETIC_PRIVATE_SENTINEL"})).toThrow();
+  }finally{f.close();}
+ });
+ test("contradictory diagnostic cannot turn invalid response into a proposal",async()=>{
+  const f=fixture();try{
+   const {mkdirSync}=await import("node:fs");mkdirSync(f.ledger,{mode:0o700});
+   const out=await runApprovedSubscriptionPropositionRun({manifestRaw:f.raw,goldRaw:gold,approvedFingerprint:sha(f.raw),
+    createAdapter:()=>({assess:async()=>({response:{},telemetry:subscriptionTelemetry(message),diagnostic:"accepted"})})});
+   expect(out.complete).toBe(false);expect(out.transportFailures).toBe(1);expect(out.scoring.counts.correctUseful).toBe(0);
   }finally{f.close();}
  });
  test("missing telemetry stops execution rather than crediting a prediction",async()=>{
