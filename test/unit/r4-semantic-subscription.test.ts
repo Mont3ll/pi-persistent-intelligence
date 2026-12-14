@@ -3,9 +3,10 @@ import {mkdtempSync,writeFileSync,readFileSync,rmSync,readdirSync} from "node:fs
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createHash} from "node:crypto";
+import {zstdCompressSync} from "node:zlib";
 import {semanticRequest} from "../../src/semantic-assessment";
 import {SUBSCRIPTION_PROVIDER,SUBSCRIPTION_MODEL,SUBSCRIPTION_API,SUBSCRIPTION_BASE,SUBSCRIPTION_ENDPOINT,
-  subscriptionCredentials,assertSubscriptionModel,installSubscriptionFetchGuard,subscriptionTelemetry,readSubscriptionResult,parseSubscriptionPropositionRequest}
+  subscriptionCredentials,assertSubscriptionModel,installSubscriptionFetchGuard,subscriptionTelemetry,readSubscriptionResult,parseSubscriptionPropositionRequest,SUBSCRIPTION_WIRE_MAX_BYTES}
   from "../../src/semantic-subscription";
 import {describeSubscriptionPropositionRun,prepareSubscriptionPropositionRun,prepareSemanticBenchmarkRun,
   runApprovedSubscriptionPropositionRun} from "../../src/semantic-benchmark-run";
@@ -26,6 +27,9 @@ function fixture(){
   operatorReview:"confirmed",externalControls:"confirmed"};
  return {root,auth,ledger,credential,write,manifest,raw:JSON.stringify(manifest),close:()=>rmSync(root,{recursive:true,force:true})};
 }
+const sdkBody=()=>({model:SUBSCRIPTION_MODEL,reasoning:{effort:"low",summary:"auto"},stream:true,store:false,
+  input:[{role:"developer",content:"system"},{role:"user",content:[{type:"input_text",text:"fixture prompt"}]}],
+  text:{verbosity:"low"},include:["reasoning.encrypted_content"],prompt_cache_key:"fixture-session",tool_choice:"auto",parallel_tool_calls:true});
 const message={role:"assistant",provider:SUBSCRIPTION_PROVIDER,model:SUBSCRIPTION_MODEL,api:SUBSCRIPTION_API,
   thinkingLevel:"low",providerThinkingLevel:"low",usage:{input:12,output:4,cacheRead:0,cacheWrite:0,totalTokens:16,reasoning:2}};
 describe("subscription-only assessment boundary",()=>{
@@ -72,7 +76,7 @@ describe("subscription-only assessment boundary",()=>{
   const f=fixture(),original=globalThis.fetch;let calls=0;
   globalThis.fetch=(async(_req:Request,init?:RequestInit)=>{calls++;expect(init?.redirect).toBe("error");return new Response("ok");}) as unknown as typeof fetch;
   const guard=installSubscriptionFetchGuard(subscriptionCredentials(f.auth),"fixture prompt","system");
-  const body={model:SUBSCRIPTION_MODEL,reasoning:{effort:"low"},stream:true,store:false,instructions:"system",input:[{role:"user",content:[{type:"input_text",text:"fixture prompt"}]}]};
+  const body=sdkBody();
   const init={method:"POST",headers:{Authorization:"Bearer "+f.credential.access},body:JSON.stringify(body)};
   try{
    await fetch(SUBSCRIPTION_ENDPOINT,init);guard.assertComplete();expect(calls).toBe(1);
@@ -83,7 +87,7 @@ describe("subscription-only assessment boundary",()=>{
  test("wrong route, bearer, payload or effort never dispatched",async()=>{
   const f=fixture(),original=globalThis.fetch;let calls=0;
   globalThis.fetch=(async()=>{calls++;return new Response("ok");}) as typeof fetch;
-  const body={model:SUBSCRIPTION_MODEL,reasoning:{effort:"low"},stream:true,store:false,instructions:"system",input:[{role:"user",content:[{type:"input_text",text:"fixture prompt"}]}]};
+  const body=sdkBody();
   try{
    for(const [url,token,payload] of [
     ["https://api.openai.com/v1/responses",f.credential.access,body],
@@ -92,11 +96,59 @@ describe("subscription-only assessment boundary",()=>{
     [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,input:[]}],
     [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,service_tier:"priority"}],
     [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,instructions:"unexpected context"}],
+    [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,input:[{role:"developer",content:"system\n<cwd>/private</cwd>"},body.input[1]]}],
+    [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,input:[{role:"developer",content:"system\n<model>unexpected</model>"},body.input[1]]}],
+    [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,input:[body.input[0],{role:"user",content:[{type:"input_text",text:"fixture prompt"},{type:"input_text",text:"extra context"}]}]}],
+    [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,metadata:{extra:"hidden"}}],
+    [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,reasoning:{effort:"low",extra:"hidden"}}],
+    [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,previous_response_id:"previous"}],
     [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,input:[...body.input,{role:"assistant",content:[]}]}],
    ] as const){
     const g=installSubscriptionFetchGuard(subscriptionCredentials(f.auth),"fixture prompt","system");
     try{await expect(fetch(url,{method:"POST",headers:{Authorization:"Bearer "+token},body:JSON.stringify(payload)})).rejects.toThrow();}
     finally{g.restore();}
+   }
+   expect(calls).toBe(0);
+  }finally{globalThis.fetch=original;f.close();}
+ });
+ test("SDK zstd developer/user wire is decoded and only verified JSON dispatched",async()=>{
+  const f=fixture(),original=globalThis.fetch;let calls=0;
+  const body=sdkBody();
+  globalThis.fetch=(async(req:Request,init?:RequestInit)=>{
+   calls++;expect(req.headers.get("content-encoding")).toBeNull();expect(req.headers.get("content-length")).toBeNull();
+   expect(req.headers.get("content-type")).toBe("application/json");expect(init?.redirect).toBe("error");
+   expect(await req.json()).toEqual(body);return new Response("ok");
+  }) as unknown as typeof fetch;
+  const guard=installSubscriptionFetchGuard(subscriptionCredentials(f.auth),"fixture prompt","system");
+  try{
+   const compressed=new Uint8Array(zstdCompressSync(JSON.stringify(body)));
+   await fetch(SUBSCRIPTION_ENDPOINT,{method:"POST",headers:{Authorization:"Bearer "+f.credential.access,
+    "content-encoding":"zstd","content-type":"application/json"},body:compressed});
+   guard.assertComplete();expect(calls).toBe(1);
+  }finally{guard.restore();globalThis.fetch=original;f.close();}
+ });
+ test("compressed malformed, oversized or context-bearing wire never dispatches",async()=>{
+  const f=fixture(),original=globalThis.fetch;let calls=0;
+  globalThis.fetch=(async()=>{calls++;return new Response("ok");}) as typeof fetch;
+  const body=sdkBody(),compress=(v:string)=>new Uint8Array(zstdCompressSync(v));
+  const variants=[
+    {encoding:"zstd",bytes:new Uint8Array([1,2,3])},
+    {encoding:"zstd",bytes:compress(JSON.stringify(body)).slice(0,8)},
+    {encoding:"zstd",bytes:compress(JSON.stringify({...body,input:[{role:"developer",content:"system extra"},body.input[1]]}))},
+    {encoding:"zstd",bytes:compress(JSON.stringify({...body,reasoning:{effort:"high"}}))},
+    {encoding:"zstd",bytes:compress(" ".repeat(SUBSCRIPTION_WIRE_MAX_BYTES+1))},
+    {encoding:"gzip",bytes:compress(JSON.stringify(body))},
+    {encoding:"identity",bytes:new Uint8Array(SUBSCRIPTION_WIRE_MAX_BYTES+1)},
+    {encoding:"identity",bytes:new Uint8Array([0xc0,0xaf])},
+  ];
+  try{
+   for(const {encoding,bytes} of variants){
+    const guard=installSubscriptionFetchGuard(subscriptionCredentials(f.auth),"fixture prompt","system");
+    try{
+     await expect(fetch(SUBSCRIPTION_ENDPOINT,{method:"POST",headers:{Authorization:"Bearer "+f.credential.access,
+      "content-encoding":encoding},body:bytes})).rejects.toThrow();
+     expect(guard.attempts()).toBe(0);
+    }finally{guard.restore();}
    }
    expect(calls).toBe(0);
   }finally{globalThis.fetch=original;f.close();}

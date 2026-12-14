@@ -2,6 +2,7 @@
  * This is not a general network sandbox or a service-side quota control. */
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import * as zlib from "node:zlib";
 import { semanticRequest, type SemanticRequest } from "./semantic-assessment";
 import { scanSecrets } from "./secret-scanner";
 export const SUBSCRIPTION_PROVIDER="openai-codex";
@@ -68,6 +69,68 @@ export function assertSubscriptionModel(model:unknown) {
     ||model.api!==SUBSCRIPTION_API||model.baseUrl!==SUBSCRIPTION_BASE
     ||model.reasoning!==true||!obj(model.thinkingLevelMap)||model.thinkingLevelMap.low!=="low")throw error();
 }
+// JSON escaping can expand the original bounded request. Limit both the
+// encoded wire and decoded body; no unrestricted compressed input allocation.
+export const SUBSCRIPTION_WIRE_MAX_BYTES=128*1024;
+async function readSubscriptionWireBody(request:Request):Promise<unknown> {
+  const encoding=request.headers.get("content-encoding");
+  if(encoding!==null&&encoding!=="identity"&&encoding!=="zstd")throw error();
+  const stream=request.clone().body;
+  if(!stream)throw error();
+  const reader=stream.getReader();
+  const chunks:Uint8Array[]=[];
+  let size=0,ended=false;
+  try {
+    for(;;){
+      const item=await reader.read();
+      if(item.done){ended=true;break;}
+      size+=item.value.byteLength;
+      if(size>SUBSCRIPTION_WIRE_MAX_BYTES)throw error();
+      chunks.push(item.value);
+    }
+  } finally {
+    if(!ended)void reader.cancel().catch(()=>{});
+    reader.releaseLock();
+  }
+  const encoded=Buffer.concat(chunks);
+  const bytes=encoding==="zstd"
+    ?zlib.zstdDecompressSync(encoded,{maxOutputLength:SUBSCRIPTION_WIRE_MAX_BYTES})
+    :encoded;
+  if(!bytes.byteLength||bytes.byteLength>SUBSCRIPTION_WIRE_MAX_BYTES)throw error();
+  return JSON.parse(new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes)) as unknown;
+}
+const sdkWireKeys=new Set(["model","store","stream","input","text","include","prompt_cache_key",
+  "tool_choice","parallel_tool_calls","max_output_tokens","temperature","service_tier","tools","reasoning"]);
+/** SDK v1.10.0 uses a leading developer string, followed by a single user
+ * input_text item. Never accept an arbitrary developer message, prefix match,
+ * additional context, configuration_update item or extra content part. */
+function exactSubscriptionInput(value:unknown,requestText:string,systemText:string):boolean {
+  if(!Array.isArray(value)||value.length!==2)return false;
+  const [developer,user]=value;
+  if(!obj(developer)||!exact(developer,["role","content"])||developer.role!=="developer"||developer.content!==systemText
+    ||!obj(user)||!exact(user,["role","content"])||user.role!=="user")return false;
+  const parts=user.content;
+  return Array.isArray(parts)&&parts.length===1&&obj(parts[0])
+    &&exact(parts[0],["type","text"])&&parts[0].type==="input_text"&&parts[0].text===requestText;
+}
+function validSubscriptionWire(body:unknown,requestText:string,systemText:string):body is Record<string,unknown> {
+  if(!obj(body)||Object.keys(body).some(k=>!sdkWireKeys.has(k))
+    ||body.model!==SUBSCRIPTION_MODEL||body.stream!==true||body.store!==false
+    ||!obj(body.reasoning)||body.reasoning.effort!=="low"
+    ||Object.keys(body.reasoning).some(k=>k!=="effort"&&k!=="summary")
+    ||(body.reasoning.summary!==undefined&&body.reasoning.summary!=="auto")
+    ||(body.tools!==undefined&&(!Array.isArray(body.tools)||body.tools.length!==0))
+    ||(body.service_tier!==undefined&&body.service_tier!=="default"&&body.service_tier!=="auto")
+    ||(body.tool_choice!==undefined&&body.tool_choice!=="auto"&&body.tool_choice!=="none")
+    ||(body.parallel_tool_calls!==undefined&&typeof body.parallel_tool_calls!=="boolean")
+    ||(body.prompt_cache_key!==undefined&&(typeof body.prompt_cache_key!=="string"||!/^[A-Za-z0-9_-]{1,64}$/.test(body.prompt_cache_key)))
+    ||(body.text!==undefined&&(!obj(body.text)||!exact(body.text,["verbosity"])||!["low","medium","high"].includes(String(body.text.verbosity))))
+    ||(body.include!==undefined&&(!Array.isArray(body.include)||body.include.length!==1||body.include[0]!=="reasoning.encrypted_content"))
+    ||(body.max_output_tokens!==undefined&&(typeof body.max_output_tokens!=="number"||!Number.isSafeInteger(body.max_output_tokens)||body.max_output_tokens<=0||body.max_output_tokens>1_000_000))
+    ||(body.temperature!==undefined&&(typeof body.temperature!=="number"||!Number.isFinite(body.temperature)||body.temperature<0||body.temperature>2)))
+    return false;
+  return exactSubscriptionInput(body.input,requestText,systemText);
+}
 /** Allow exactly one fetch dispatch with the pinned OAuth bearer and request
  * identity. Explicit SSE settings disable WebSocket use in the supported SDK.
  * The guard checks the selected transport, not arbitrary process networking.
@@ -76,29 +139,27 @@ export function installSubscriptionFetchGuard(credentials:ReturnType<typeof subs
   const original=globalThis.fetch;
   let attempts=0,denied=false;
   const reject=()=>{denied=true;throw error();};
-  const exactInput=(value:unknown):boolean=>{
-    if(!Array.isArray(value)||value.length!==1||!obj(value[0])||value[0].role!=="user"
-      ||(value[0].type!==undefined&&value[0].type!=="message"))return false;
-    const parts=value[0].content;
-    return Array.isArray(parts)&&parts.length===1&&obj(parts[0])
-      &&exact(parts[0],["type","text"])&&parts[0].type==="input_text"&&parts[0].text===requestText;
-  };
   const dispatch=async(input:RequestInfo|URL,init?:RequestInit)=>{
     if(attempts!==0||denied)return reject();
     const request=new Request(input,init);
     if(request.url!==SUBSCRIPTION_ENDPOINT||request.method!=="POST")return reject();
     const credential=await credentials.read(SUBSCRIPTION_PROVIDER);
     if(!credential||request.headers.get("authorization")!=="Bearer "+credential.access)return reject();
-    const body:unknown=JSON.parse(await request.clone().text());
-    if(!obj(body)||body.model!==SUBSCRIPTION_MODEL||!obj(body.reasoning)||body.reasoning.effort!=="low"
-      ||body.stream!==true||body.store!==false||body.previous_response_id!==undefined
-      ||(body.tools!==undefined&&(!Array.isArray(body.tools)||body.tools.length!==0))
-      ||(body.service_tier!==undefined&&body.service_tier!=="default"&&body.service_tier!=="auto")
-      ||body.instructions!==systemText||!exactInput(body.input))return reject();
+    const body=await readSubscriptionWireBody(request);
+    if(!validSubscriptionWire(body,requestText,systemText))return reject();
+    // Send the validated JSON object, not unchecked compressed/trailing bytes.
+    // Pi 1.10.0 itself uses plain JSON if compression is unavailable. This
+    // normalization changes transport encoding only, never prompt contents.
+    const normalized=JSON.stringify(body);
+    if(Buffer.byteLength(normalized)>SUBSCRIPTION_WIRE_MAX_BYTES)return reject();
+    const headers=new Headers(request.headers);
+    headers.delete("content-encoding");headers.delete("content-length");
+    headers.set("content-type","application/json");
+    const forwarded=new Request(request,{headers,body:normalized,redirect:"error"});
     // Check again after asynchronous reads: concurrent calls cannot both win.
     if(attempts!==0||denied)return reject();
     attempts++;
-    return original(request,{redirect:"error"});
+    return original(forwarded,{redirect:"error"});
   };
   const guarded=async(input:RequestInfo|URL,init?:RequestInit)=>{
     try{return await dispatch(input,init);}catch{denied=true;throw error();}

@@ -98,17 +98,27 @@ async function run(): Promise<void> {
   let deadlineExpired = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   try {
+    let fixedPromptProjections=0;
     const settingsManager = sdk.SettingsManager.inMemory(subscription
-      ? {compaction:{enabled:false},transport:"sse",retry:{enabled:false,maxRetries:0,provider:{maxRetries:0}}}
+      ? {compaction:{enabled:false},cacheWarming:"off",transport:"sse",retry:{enabled:false,maxRetries:0,provider:{maxRetries:0}}}
       : { compaction: { enabled: false } });
     const resourceLoader = new sdk.DefaultResourceLoader({
       cwd: sandbox, agentDir, settingsManager,
       noExtensions: true, noSkills: true, noPromptTemplates: true,
       noThemes: true, noContextFiles: true,
       systemPromptOverride: () => selectedSystemInstruction,
+      // SDK 1.10.0 augments systemPromptOverride with model/cwd sections.
+      // This one locally defined hook uses the supported exact forced prompt
+      // projection instead. No discovered or externally supplied extension.
+      ...(subscription?{extensionFactories:[(pi:{on(event:"before_agent_start",handler:()=>{systemPrompt:string}):void})=>{
+        pi.on("before_agent_start",()=>{fixedPromptProjections++;return {systemPrompt:selectedSystemInstruction};});
+      }]}:{}),
     });
     await resourceLoader.reload();
-    if (resourceLoader.getExtensions().extensions.length !== 0
+    const loaded=resourceLoader.getExtensions();
+    const extensions=loaded.extensions as Array<{path:string}>;
+    if (extensions.length !== (subscription?1:0)
+      || (subscription&&(extensions[0]?.path!=="<inline:1>"||loaded.errors.length!==0))
       || resourceLoader.getSkills().skills.length !== 0
       || resourceLoader.getAgentsFiles().agentsFiles.length !== 0) {
       throw new Error("unexpected_discovered_resources");
@@ -121,7 +131,10 @@ async function run(): Promise<void> {
     if(subscription) {
       if(!modelRuntime.isUsingOAuth(provider)||!modelRuntime.isUsingSubscription(provider))
         throw new Error("subscription_route_unavailable");
-    } else await modelRuntime.setRuntimeApiKey(provider,apiKey!);
+    } else {
+      if (!apiKey) throw new Error("explicit_model_credential_required");
+      await modelRuntime.setRuntimeApiKey(provider, apiKey);
+    }
     const model = modelRuntime.getModel(provider, modelId);
     if (!model) throw new Error("model_unavailable");
     if (model.provider !== provider || model.id !== modelId)
@@ -134,7 +147,10 @@ async function run(): Promise<void> {
       settingsManager, resourceLoader,
     });
     session = created.session;
-    if(subscription && created.session.thinkingLevel!=="low")throw new Error("subscription_effort_mismatch");
+    if(subscription) {
+      if(created.session.thinkingLevel!=="low")throw new Error("subscription_effort_mismatch");
+      await created.session.bindExtensions({});
+    }
     if (session.getActiveToolNames().length !== 0) throw new Error("tools_not_disabled");
     deadline = setTimeout(() => {
       // An SDK prompt() may resolve normally with a partial assistant message
@@ -158,6 +174,7 @@ async function run(): Promise<void> {
     }, deadlineExpired);
     let telemetry:ReturnType<typeof subscriptionTelemetry>|undefined;
     if(subscription){
+      if(fixedPromptProjections!==1)throw new Error("subscription_prompt_projection_mismatch");
       guard!.assertComplete();
       const messages=session.agent.state.messages;
       telemetry=subscriptionTelemetry(messages[messages.length-1]);
@@ -181,7 +198,8 @@ async function run(): Promise<void> {
       output=review.status==="proposal_only"?review.result:review.reason==="model_abstained"
         ?{version:1,sourceHash:request.source.hash,outcome:"abstain",propositions:[]}:{};
     }
-    process.stdout.write(JSON.stringify(subscription?{response:output,telemetry}:output) + "\n");
+    if(subscription)process.stdout.write(JSON.stringify({response:output,telemetry}) + "\n");
+    else process.stdout.write(JSON.stringify(output) + "\n");
   } finally {
     if (deadline) clearTimeout(deadline);
     session?.dispose();
