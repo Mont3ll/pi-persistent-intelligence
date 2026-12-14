@@ -101,7 +101,10 @@ export function semanticRequest(turn: OriginalTurn): SemanticRequest {
   const req: SemanticRequest = Object.freeze({
     version: 1 as const, source,
     instructions: [
-      "Return JSON only: version=1, sourceHash, outcome, propositions.",
+      "Return exactly one JSON object, with only these four keys: version, sourceHash, outcome, propositions.",
+      "version must be the number 1; sourceHash must copy source.hash exactly.",
+      'outcome must be exactly "proposed" or "abstain". Use "proposed" for 1 to 12 propositions; use "abstain" with an empty propositions array.',
+      "Every proposition must be an object with exactly these seven keys: start, end, quote, disposition, endorsement, duration, scope.",
       "Extract atomic propositions and exact UTF-16 [start,end) source spans.",
       "Quote must equal the original substring. Label durable/temporary/uncertain/not_memory,",
       "direct_user/quoted/reported/unknown endorsement, standing/bounded/unknown duration,",
