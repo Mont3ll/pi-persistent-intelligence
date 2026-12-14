@@ -76,5 +76,10 @@ describe("R4 Pi-hosted LLM evaluation worker (no model calls)", () => {
     expect(source.indexOf("assertSuccessfulSemanticCompletion({"))
       .toBeLessThan(source.indexOf("process.stdout.write(JSON.stringify(output)"));
     expect(source).not.toContain("process.env.HOME");
+    // The explicit subscription branch must not weaken the legacy boundary.
+    expect(source).toContain('if (!apiKey) throw new Error("explicit_model_credential_required");');
+    expect(source).toContain('pi.on("before_agent_start"');
+    expect(source).toContain('cacheWarming:"off"');
+    expect(source).toContain('fixedPromptProjections!==1');
   });
 });

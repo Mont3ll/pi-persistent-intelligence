@@ -7,12 +7,14 @@ import { semanticRequest, validateSemanticProposal, type SemanticAdapter, type S
 import { prepareCanonicalBenchmark, scoreCanonicalBenchmark } from "./semantic-canonical-benchmark";
 import type { CanonicalContextRequest } from "./semantic-canonical-context";
 import { sanitizeCanonicalResponse } from "./semantic-canonical-wire";
+import { SUBSCRIPTION_PROVIDER, SUBSCRIPTION_MODEL, SUBSCRIPTION_ENDPOINT, readSubscriptionResult, parseSubscriptionPropositionRequest } from "./semantic-subscription";
 
 type Partition = "development" | "holdout";
 type Protocol = "propositions" | "canonical-relations-v1";
 type Manifest = Readonly<{
-  version: 1 | 2; protocol?: "canonical-relations-v1"; requestSetSha256?: string; datasetSha256: string; partition: Partition;
-  dataClass: "reviewed-public-synthetic"; mode: "loopback" | "provider";
+  version: 1 | 2 | 3; protocol?: Protocol; requestSetSha256?: string;
+  authFile?: string; thinkingLevel?: "low"; usagePolicy?: "included-only"; datasetSha256: string; partition: Partition;
+  dataClass: "reviewed-public-synthetic"; mode: "loopback" | "provider" | "subscription";
   provider: string; model: string; declaredDestination: string;
   declaredRetention: string; ledgerRoot: string;
   maxAttempts: number; maxRequestBytes: number; maxTotalRequestBytes: number;
@@ -29,19 +31,20 @@ const keys = ["version","datasetSha256","partition","dataClass","mode","provider
   "declaredRetention","ledgerRoot","maxAttempts","maxRequestBytes","maxTotalRequestBytes",
   "reserveMicrosPerAttempt","maxReservedMicros","operatorReview","externalControls"].sort();
 
-function readManifest(raw: string, protocol: Protocol): Manifest {
+function readManifest(raw: string, protocol: Protocol, subscription = false): Manifest {
   const canonical = protocol === "canonical-relations-v1";
-  const requiredKeys = canonical ? [...keys, "protocol", "requestSetSha256"].sort() : keys;
+  const requiredKeys = subscription ? [...keys,"protocol","requestSetSha256","authFile","thinkingLevel","usagePolicy"].sort()
+    : canonical ? [...keys, "protocol", "requestSetSha256"].sort() : keys;
   if (Buffer.byteLength(raw) > 16_384) throw new Error("invalid_run_manifest");
   let value: unknown;
   try { value = JSON.parse(raw); } catch { throw new Error("invalid_run_manifest"); }
   if (!value || typeof value !== "object" || Array.isArray(value)
     || JSON.stringify(Object.keys(value).sort()) !== JSON.stringify(requiredKeys)) throw new Error("invalid_run_manifest");
   const m = value as Record<string, unknown>;
-  if (m.version !== (canonical ? 2 : 1) || (canonical && (m.protocol !== protocol || !digest(m.requestSetSha256))) || !digest(m.datasetSha256)
+  if (m.version !== (subscription ? 3 : canonical ? 2 : 1) || ((canonical || subscription) && (m.protocol !== protocol || !digest(m.requestSetSha256))) || !digest(m.datasetSha256)
     || (m.partition !== "development" && m.partition !== "holdout")
     || m.dataClass !== "reviewed-public-synthetic"
-    || (m.mode !== "loopback" && m.mode !== "provider")
+    || (subscription ? m.mode !== "subscription" : (m.mode !== "loopback" && m.mode !== "provider"))
     || !bounded(m.provider, 128) || !bounded(m.model, 256)
     || !bounded(m.declaredDestination, 512) || !bounded(m.declaredRetention, 512)
     || !bounded(m.ledgerRoot, 4096) || !isAbsolute(m.ledgerRoot) || resolve(m.ledgerRoot) !== m.ledgerRoot
@@ -50,6 +53,10 @@ function readManifest(raw: string, protocol: Protocol): Manifest {
     || !integer(m.reserveMicrosPerAttempt, 0, 1_000_000_000)
     || !integer(m.maxReservedMicros, 0, 1_000_000_000)
     || m.operatorReview !== "confirmed"
+    || (subscription && (m.provider !== SUBSCRIPTION_PROVIDER || m.model !== SUBSCRIPTION_MODEL
+      || m.declaredDestination !== SUBSCRIPTION_ENDPOINT || m.thinkingLevel !== "low" || m.usagePolicy !== "included-only"
+      || !bounded(m.authFile,4096) || !isAbsolute(m.authFile) || resolve(m.authFile)!==m.authFile
+      || m.externalControls !== "confirmed" || m.reserveMicrosPerAttempt !== 0 || m.maxReservedMicros !== 0))
     || (m.mode === "loopback" && (m.externalControls !== "not-applicable"
       || m.reserveMicrosPerAttempt !== 0 || m.maxReservedMicros !== 0))
     || (m.mode === "provider" && (m.externalControls !== "confirmed"
@@ -64,8 +71,8 @@ type Planned<R> = Readonly<{ id: string; request: R }>;
  * partition, destination declarations and budgets. No gold labels or original
  * session/turn identifiers are sent to the assessor. */
 function planRequests<R>(manifestRaw: string, goldRaw: string, protocol: Protocol,
-  build: (raw: string, partition: Partition) => readonly Planned<R>[]) {
-  const manifest = readManifest(manifestRaw, protocol);
+  build: (raw: string, partition: Partition) => readonly Planned<R>[], subscription = false) {
+  const manifest = readManifest(manifestRaw, protocol, subscription);
   if (hash(goldRaw) !== manifest.datasetSha256) throw new Error("dataset_fingerprint_mismatch");
   const selected = build(goldRaw, manifest.partition);
   if (!selected.length || selected.length > manifest.maxAttempts) throw new Error("attempt_budget_exceeded");
@@ -83,6 +90,8 @@ function planRequests<R>(manifestRaw: string, goldRaw: string, protocol: Protoco
   if (manifest.protocol && requestSetSha256 !== manifest.requestSetSha256) throw new Error("request_set_fingerprint_mismatch");
   const summary = Object.freeze({ fingerprint: hash(manifestRaw), datasetSha256: manifest.datasetSha256,
     ...(manifest.protocol ? { protocol: manifest.protocol, requestSetSha256 } : {}),
+    ...(subscription ? { thinkingLevel: manifest.thinkingLevel, usagePolicy: manifest.usagePolicy, authentication: "stored-oauth-read-only",
+      includedQuotaEnforcedHere: false } : {}),
     partition: manifest.partition, dataClass: manifest.dataClass, mode: manifest.mode,
     provider: manifest.provider, model: manifest.model, declaredDestination: manifest.declaredDestination,
     declaredRetention: manifest.declaredRetention, plannedAttempts: requests.length,
@@ -91,14 +100,33 @@ function planRequests<R>(manifestRaw: string, goldRaw: string, protocol: Protoco
   return { manifest, requests, summary };
 }
 
-function plan(manifestRaw: string, goldRaw: string) {
-  return planRequests(manifestRaw, goldRaw, "propositions", (raw, partition) =>
-    parseSemanticBenchmark(raw).filter(row => row.partition === partition).map((row,i) => ({
-      id: row.id, request: semanticRequest({sessionId:"benchmark-session",turnId:"case-"+(i+1),text:row.original.text}),
-    })));
+function propositionRequests(raw:string,partition:Partition) {
+  return parseSemanticBenchmark(raw).filter(row => row.partition === partition).map((row,i) => ({
+    id:row.id,request:semanticRequest({sessionId:"benchmark-session",turnId:"case-"+(i+1),text:row.original.text}),
+  }));
 }
-function canonicalPlan(manifestRaw: string, goldRaw: string) {
-  return planRequests(manifestRaw, goldRaw, "canonical-relations-v1", prepareCanonicalBenchmark);
+function plan(manifestRaw: string, goldRaw: string, subscription = false) {
+  return planRequests(manifestRaw, goldRaw, "propositions", subscription?subscriptionPropositionRequests:propositionRequests,subscription);
+}
+function canonicalPlan(manifestRaw: string, goldRaw: string, subscription = false) {
+  return planRequests(manifestRaw, goldRaw, "canonical-relations-v1", prepareCanonicalBenchmark,subscription);
+}
+function subscriptionPropositionRequests(raw:string,partition:Partition) {
+  return propositionRequests(raw,partition).map(item=>({id:item.id,request:parseSubscriptionPropositionRequest(item.request)}));
+}
+export function describeSubscriptionPropositionRun(goldRaw:string,partition:Partition) {
+  if(partition!=="development"&&partition!=="holdout")throw Error("invalid_partition");
+  const requests=subscriptionPropositionRequests(goldRaw,partition).map(item=>item.request);
+  if(!requests.length)throw Error("empty_benchmark_partition");
+  return {protocol:"propositions" as const,partition,datasetSha256:hash(goldRaw),
+    requestSetSha256:hash(JSON.stringify(requests)),plannedAttempts:requests.length,
+    plannedRequestBytes:requests.reduce((total,request)=>total+Buffer.byteLength(JSON.stringify(request)),0)};
+}
+export function prepareSubscriptionPropositionRun(manifestRaw:string,goldRaw:string) {
+  return plan(manifestRaw,goldRaw,true).summary;
+}
+export function prepareSubscriptionCanonicalRun(manifestRaw:string,goldRaw:string) {
+  return canonicalPlan(manifestRaw,goldRaw,true).summary;
 }
 export function prepareSemanticBenchmarkRun(manifestRaw: string, goldRaw: string) {
   return plan(manifestRaw, goldRaw).summary;
@@ -175,7 +203,14 @@ async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof plan
     appendDurable(journal, { attempt: attempted, state: "started" });
     const started = performance.now();
     let raw: unknown;
-    try { raw = await adapter.assess(item.request); }
+    let telemetry: ReturnType<typeof readSubscriptionResult>["telemetry"] | undefined;
+    try {
+      raw = await adapter.assess(item.request);
+      if (manifest.mode === "subscription") {
+        const verified = readSubscriptionResult(raw);
+        raw = verified.response; telemetry = verified.telemetry;
+      }
+    }
     catch {
       transportFailures++;
       appendDurable(journal, { attempt: attempted, state: "transport_failed", elapsedMs: Math.max(0, performance.now() - started) });
@@ -189,7 +224,7 @@ async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof plan
     const prediction = { id: item.id, response };
     appendDurable(predictionPath, prediction);
     predictions.push(JSON.stringify(prediction) + "\n");
-    appendDurable(journal, { attempt: attempted, state, elapsedMs: Math.max(0, performance.now() - started) });
+    appendDurable(journal, { attempt: attempted, state, ...(telemetry ? { telemetry } : {}), elapsedMs: Math.max(0, performance.now() - started) });
   }
   const report = {
     ...summary, attempted, transportFailures, invalidResponses, modelAbstentions,
@@ -203,19 +238,27 @@ async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof plan
   return report;
 }
 
-export async function runApprovedSemanticBenchmark(input: RunInput<SemanticRequest> & {
-  createAdapter: (context: BenchmarkRunContext) => SemanticAdapter;
-}) {
-  return execute(input, plan(input.manifestRaw,input.goldRaw), (request,raw) => {
+function sanitizeProposition(request:SemanticRequest,raw:unknown):Sanitized {
     const review=validateSemanticProposal(request,raw);
     if (review.status === "proposal_only") return {response:review.result,state:"proposal_only"};
     if (review.reason === "model_abstained") return {response:{version:1,sourceHash:request.source.hash,outcome:"abstain",propositions:[]},state:"model_abstained"};
     return {response:{},state:"invalid_response"};
-  },scoreSemanticBenchmark);
+}
+function sanitizeCanonical(request:CanonicalContextRequest,raw:unknown):Sanitized {
+  const response=sanitizeCanonicalResponse(request,raw);
+  return response === null ? {response:null,state:"invalid_response"} : {response,state:"relations_validated"};
+}
+export async function runApprovedSemanticBenchmark(input: RunInput<SemanticRequest> & {
+  createAdapter: (context: BenchmarkRunContext) => SemanticAdapter;
+}) {
+  return execute(input,plan(input.manifestRaw,input.goldRaw),sanitizeProposition,scoreSemanticBenchmark);
 }
 export async function runApprovedCanonicalBenchmark(input: RunInput<CanonicalContextRequest>) {
-  return execute(input, canonicalPlan(input.manifestRaw,input.goldRaw), (request,raw) => {
-    const response=sanitizeCanonicalResponse(request,raw);
-    return response === null ? {response:null,state:"invalid_response"} : {response,state:"relations_validated"};
-  },scoreCanonicalBenchmark);
+  return execute(input,canonicalPlan(input.manifestRaw,input.goldRaw),sanitizeCanonical,scoreCanonicalBenchmark);
+}
+export async function runApprovedSubscriptionPropositionRun(input:RunInput<SemanticRequest>) {
+  return execute(input,plan(input.manifestRaw,input.goldRaw,true),sanitizeProposition,scoreSemanticBenchmark);
+}
+export async function runApprovedSubscriptionCanonicalRun(input:RunInput<CanonicalContextRequest>) {
+  return execute(input,canonicalPlan(input.manifestRaw,input.goldRaw,true),sanitizeCanonical,scoreCanonicalBenchmark);
 }
