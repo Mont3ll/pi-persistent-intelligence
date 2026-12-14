@@ -16,7 +16,7 @@ const prop={start:0,end:text.length,quote:text,disposition:"durable",endorsement
 const gold=JSON.stringify({id:"case",group:"family",partition:"development",original:{sessionId:"s",turnId:"t",text},expected:[prop]})+"\n";
 function fixture(){
  const root=mkdtempSync(join(tmpdir(),"pi-subscription-")),auth=join(root,"auth.json"),ledger=join(root,"ledger");
- const credential={type:"oauth",access:"fixture-access",refresh:"fixture-refresh",expires:Date.now()+3_600_000};
+ const credential={type:"oauth" as const,access:"fixture-access",refresh:"fixture-refresh",expires:Date.now()+3_600_000};
  const write=(value:unknown)=>writeFileSync(auth,JSON.stringify(value),{mode:0o600});
  write({[SUBSCRIPTION_PROVIDER]:credential,openai:{type:"api_key",key:"never-use"}});
  const d=describeSubscriptionPropositionRun(gold,"development");
@@ -86,7 +86,7 @@ describe("subscription-only assessment boundary",()=>{
  });
  test("wrong route, bearer, payload or effort never dispatched",async()=>{
   const f=fixture(),original=globalThis.fetch;let calls=0;
-  globalThis.fetch=(async()=>{calls++;return new Response("ok");}) as typeof fetch;
+  globalThis.fetch=(async()=>{calls++;return new Response("ok");}) as unknown as typeof fetch;
   const body=sdkBody();
   try{
    for(const [url,token,payload] of [
@@ -129,7 +129,7 @@ describe("subscription-only assessment boundary",()=>{
  });
  test("compressed malformed, oversized or context-bearing wire never dispatches",async()=>{
   const f=fixture(),original=globalThis.fetch;let calls=0;
-  globalThis.fetch=(async()=>{calls++;return new Response("ok");}) as typeof fetch;
+  globalThis.fetch=(async()=>{calls++;return new Response("ok");}) as unknown as typeof fetch;
   const body=sdkBody(),compress=(v:string)=>new Uint8Array(zstdCompressSync(v));
   const variants=[
     {encoding:"zstd",bytes:new Uint8Array([1,2,3])},
