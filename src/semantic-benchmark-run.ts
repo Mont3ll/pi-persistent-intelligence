@@ -7,7 +7,7 @@ import { semanticRequest, validateSemanticProposal, type SemanticAdapter, type S
 import { prepareCanonicalBenchmark, scoreCanonicalBenchmark } from "./semantic-canonical-benchmark";
 import type { CanonicalContextRequest } from "./semantic-canonical-context";
 import { sanitizeCanonicalResponse } from "./semantic-canonical-wire";
-import { SUBSCRIPTION_PROVIDER, SUBSCRIPTION_MODEL, SUBSCRIPTION_ENDPOINT, readSubscriptionResult } from "./semantic-subscription";
+import { SUBSCRIPTION_PROVIDER, SUBSCRIPTION_MODEL, SUBSCRIPTION_ENDPOINT, readSubscriptionResult, parseSubscriptionPropositionRequest } from "./semantic-subscription";
 
 type Partition = "development" | "holdout";
 type Protocol = "propositions" | "canonical-relations-v1";
@@ -106,14 +106,17 @@ function propositionRequests(raw:string,partition:Partition) {
   }));
 }
 function plan(manifestRaw: string, goldRaw: string, subscription = false) {
-  return planRequests(manifestRaw, goldRaw, "propositions", propositionRequests,subscription);
+  return planRequests(manifestRaw, goldRaw, "propositions", subscription?subscriptionPropositionRequests:propositionRequests,subscription);
 }
 function canonicalPlan(manifestRaw: string, goldRaw: string, subscription = false) {
   return planRequests(manifestRaw, goldRaw, "canonical-relations-v1", prepareCanonicalBenchmark,subscription);
 }
+function subscriptionPropositionRequests(raw:string,partition:Partition) {
+  return propositionRequests(raw,partition).map(item=>({id:item.id,request:parseSubscriptionPropositionRequest(item.request)}));
+}
 export function describeSubscriptionPropositionRun(goldRaw:string,partition:Partition) {
   if(partition!=="development"&&partition!=="holdout")throw Error("invalid_partition");
-  const requests=propositionRequests(goldRaw,partition).map(item=>item.request);
+  const requests=subscriptionPropositionRequests(goldRaw,partition).map(item=>item.request);
   if(!requests.length)throw Error("empty_benchmark_partition");
   return {protocol:"propositions" as const,partition,datasetSha256:hash(goldRaw),
     requestSetSha256:hash(JSON.stringify(requests)),plannedAttempts:requests.length,

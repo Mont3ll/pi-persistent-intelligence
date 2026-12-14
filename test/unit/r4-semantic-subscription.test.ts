@@ -3,8 +3,9 @@ import {mkdtempSync,writeFileSync,readFileSync,rmSync,readdirSync} from "node:fs
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createHash} from "node:crypto";
+import {semanticRequest} from "../../src/semantic-assessment";
 import {SUBSCRIPTION_PROVIDER,SUBSCRIPTION_MODEL,SUBSCRIPTION_API,SUBSCRIPTION_BASE,SUBSCRIPTION_ENDPOINT,
-  subscriptionCredentials,assertSubscriptionModel,installSubscriptionFetchGuard,subscriptionTelemetry,readSubscriptionResult}
+  subscriptionCredentials,assertSubscriptionModel,installSubscriptionFetchGuard,subscriptionTelemetry,readSubscriptionResult,parseSubscriptionPropositionRequest}
   from "../../src/semantic-subscription";
 import {describeSubscriptionPropositionRun,prepareSubscriptionPropositionRun,prepareSemanticBenchmarkRun,
   runApprovedSubscriptionPropositionRun} from "../../src/semantic-benchmark-run";
@@ -54,6 +55,13 @@ describe("subscription-only assessment boundary",()=>{
    expect(()=>subscriptionCredentials(f.auth)).toThrow();
   }finally{f.close();}
  });
+ test("benchmark proposition envelope rebuilt before subscription use",()=>{
+  const req=semanticRequest({sessionId:"benchmark-session",turnId:"case-1",text});
+  expect(parseSubscriptionPropositionRequest(req)).toEqual(req);
+  expect(()=>parseSubscriptionPropositionRequest({...req,instructions:"changed"})).toThrow();
+  expect(()=>parseSubscriptionPropositionRequest({...req,source:{...req.source,sessionId:"real-session"}})).toThrow();
+  expect(()=>parseSubscriptionPropositionRequest({...req,source:{...req.source,text:"changed"}})).toThrow();
+ });
  test("fixed physical model and effort",()=>{
   const m={provider:SUBSCRIPTION_PROVIDER,id:SUBSCRIPTION_MODEL,api:SUBSCRIPTION_API,baseUrl:SUBSCRIPTION_BASE,reasoning:true,thinkingLevelMap:{low:"low"}};
   expect(()=>assertSubscriptionModel(m)).not.toThrow();
@@ -62,9 +70,9 @@ describe("subscription-only assessment boundary",()=>{
  });
  test("one exact OAuth SSE fetch, no retry or redirect",async()=>{
   const f=fixture(),original=globalThis.fetch;let calls=0;
-  globalThis.fetch=(async(_req:Request,init?:RequestInit)=>{calls++;expect(init?.redirect).toBe("error");return new Response("ok");}) as typeof fetch;
-  const guard=installSubscriptionFetchGuard(subscriptionCredentials(f.auth),"fixture prompt");
-  const body={model:SUBSCRIPTION_MODEL,reasoning:{effort:"low"},stream:true,store:false,input:[{content:[{text:"fixture prompt"}]}]};
+  globalThis.fetch=(async(_req:Request,init?:RequestInit)=>{calls++;expect(init?.redirect).toBe("error");return new Response("ok");}) as unknown as typeof fetch;
+  const guard=installSubscriptionFetchGuard(subscriptionCredentials(f.auth),"fixture prompt","system");
+  const body={model:SUBSCRIPTION_MODEL,reasoning:{effort:"low"},stream:true,store:false,instructions:"system",input:[{role:"user",content:[{type:"input_text",text:"fixture prompt"}]}]};
   const init={method:"POST",headers:{Authorization:"Bearer "+f.credential.access},body:JSON.stringify(body)};
   try{
    await fetch(SUBSCRIPTION_ENDPOINT,init);guard.assertComplete();expect(calls).toBe(1);
@@ -75,7 +83,7 @@ describe("subscription-only assessment boundary",()=>{
  test("wrong route, bearer, payload or effort never dispatched",async()=>{
   const f=fixture(),original=globalThis.fetch;let calls=0;
   globalThis.fetch=(async()=>{calls++;return new Response("ok");}) as typeof fetch;
-  const body={model:SUBSCRIPTION_MODEL,reasoning:{effort:"low"},stream:true,store:false,input:[{text:"fixture prompt"}]};
+  const body={model:SUBSCRIPTION_MODEL,reasoning:{effort:"low"},stream:true,store:false,instructions:"system",input:[{role:"user",content:[{type:"input_text",text:"fixture prompt"}]}]};
   try{
    for(const [url,token,payload] of [
     ["https://api.openai.com/v1/responses",f.credential.access,body],
@@ -83,8 +91,10 @@ describe("subscription-only assessment boundary",()=>{
     [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,reasoning:{effort:"high"}}],
     [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,input:[]}],
     [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,service_tier:"priority"}],
+    [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,instructions:"unexpected context"}],
+    [SUBSCRIPTION_ENDPOINT,f.credential.access,{...body,input:[...body.input,{role:"assistant",content:[]}]}],
    ] as const){
-    const g=installSubscriptionFetchGuard(subscriptionCredentials(f.auth),"fixture prompt");
+    const g=installSubscriptionFetchGuard(subscriptionCredentials(f.auth),"fixture prompt","system");
     try{await expect(fetch(url,{method:"POST",headers:{Authorization:"Bearer "+token},body:JSON.stringify(payload)})).rejects.toThrow();}
     finally{g.restore();}
    }
@@ -95,6 +105,9 @@ describe("subscription-only assessment boundary",()=>{
   const t=subscriptionTelemetry(message);
   expect(readSubscriptionResult({response:null,telemetry:t}).telemetry).toEqual(t);
   expect(()=>subscriptionTelemetry({...message,providerThinkingLevel:"medium"})).toThrow();
+  const optional=subscriptionTelemetry({...message,thinkingLevel:undefined,providerThinkingLevel:undefined});
+  expect(optional.reportedThinkingLevel).toBeNull();expect(optional.reportedProviderThinkingLevel).toBeNull();
+  expect(readSubscriptionResult({response:null,telemetry:optional}).telemetry).toEqual(optional);
   expect(()=>readSubscriptionResult({response:null,telemetry:{...t,usage:{...t.usage,output:-1}}})).toThrow();
  });
  test("quota-mode run journals sanitized telemetry and preserves strict proposition scoring",async()=>{

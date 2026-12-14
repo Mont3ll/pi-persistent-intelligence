@@ -38,7 +38,7 @@ try {
         subscriptionCredentials(manifest.authFile);
         const home=join(directory,"home"),tmp=join(directory,"tmp");
         mkdirSync(home,{mode:0o700});mkdirSync(tmp,{mode:0o700});
-        return commandJsonAdapter<R>(process.execPath,[worker,"--subscription",...(canonical?["--canonical"]:[])],20_000,
+        return commandJsonAdapter<R>(process.execPath,[worker,"--subscription",...(canonical?["--canonical"]:[])],60_000,
           {PATH:"/usr/bin:/bin",HOME:home,TMPDIR:tmp,PI_R4_PI_PROVIDER:manifest.provider,
            PI_R4_PI_MODEL:manifest.model,PI_R4_SUBSCRIPTION_AUTH_FILE:manifest.authFile},directory);
       };
