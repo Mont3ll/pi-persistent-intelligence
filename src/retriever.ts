@@ -9,6 +9,7 @@ import { readDailyLog } from "./daily";
 import { runQmd, qmdSearchArgs } from "./qmd";
 import { shouldInjectMemoryContext } from "./injection-filter";
 import { renderHardRulesBlockWithCount } from "./rules";
+import { hasSemanticFactRecordLineage } from "./semantic-source-binding";
 import { MemoryFtsIndex } from "./search/fts";
 import { mergeHybridResults, parseQmdMemoryIds } from "./search/hybrid";
 import { resolveMemoryProfile } from "./profile";
@@ -81,7 +82,8 @@ function stalenessTag(record: MemoryRecord): string {
 
 function renderRecordBrief(record: MemoryRecord): string {
   const stale = stalenessTag(record);
-  const ruleTag = record.ruleType ? ` [${record.ruleType}]` : "";
+  const ruleTag = hasSemanticFactRecordLineage(record)
+    ? " [fact; context only]" : record.ruleType ? ` [${record.ruleType}]` : "";
   return `- ${record.id} [${record.layer}, conf ${record.confidence.toFixed(2)}${stale}${ruleTag}] ${record.statement}`;
 }
 

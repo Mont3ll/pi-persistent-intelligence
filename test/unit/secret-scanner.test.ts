@@ -53,3 +53,34 @@ describe("secret scanner", () => {
     expect(redacted.keep).toBe("safe");
   });
 });
+
+describe("credential literal privacy coverage",()=>{
+ test("recognizes synthetic secret-shaped payment credential in prose",()=>{
+  const value=["sk","test","FixtureOnly"+"0123456789".repeat(3)].join("_");
+  const result=scanSecrets("The password is "+value+".");
+  expect(shouldBlockPersistence(result)).toBe(true);
+  expect(result.redacted).not.toContain(value);
+ });
+ test("recognizes quoted and mixed-character explicit credential assignments",()=>{
+  for(const text of ['The password is "fixture-only-value".',"Client secret: fixture0123456789"]){
+   expect(shouldBlockPersistence(scanSecrets(text))).toBe(true);
+  }
+ });
+ test("ordinary credential-handling guidance and identifier discussion stay usable",()=>{
+  for(const text of ["Store passwords in a secret manager.","The password is required.","Use API key authentication.","Never log the access token.","The API key is configured externally."]){
+   expect(shouldBlockPersistence(scanSecrets(text))).toBe(false);
+  }
+ });
+});
+
+ test("quoted descriptions are medium confidence, recognized credential values stay high",()=>{
+  for(const input of ['The password is "stored in the secret manager".','The API key is "managed externally".']){
+   const scan=scanSecrets(input);
+   expect(scan.findings.some(f=>f.confidence==="medium")).toBe(true);
+   expect(shouldBlockPersistence(scan)).toBe(false);
+  }
+  const fixture=["sk","test","FixtureOnly"+"0123456789".repeat(3)].join("_");
+  expect(shouldBlockPersistence(scanSecrets('The password is "'+fixture+'".'))).toBe(true);
+  expect(shouldBlockPersistence(scanSecrets('The password is "a synthetic literal passphrase".'))).toBe(true);
+  expect(shouldBlockPersistence(scanSecrets('PASSWORD="managed externally"'))).toBe(true);
+ });

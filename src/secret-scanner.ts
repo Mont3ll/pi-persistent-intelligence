@@ -1,4 +1,6 @@
 export type SecretFindingKind =
+  | "stripe_secret_key"
+  | "credential_assignment"
   | "openai_api_key"
   | "github_token"
   | "aws_access_key"
@@ -54,6 +56,11 @@ const PATTERNS: PatternDef[] = [
   { kind: "ssh_private_key", confidence: "high", priority: 100, pattern: new RegExp("-----" + OPENSSH_BEGIN + "-----[\\s\\S]*?-----" + OPENSSH_END + "-----", "g") },
   { kind: "private_key_pem", confidence: "high", priority: 95, pattern: new RegExp("-----" + PEM_BEGIN + "-----[\\s\\S]*?-----" + PEM_END + "-----", "g") },
   { kind: "openai_api_key", confidence: "high", priority: 90, pattern: /\bsk-(?:proj|live|test)?-[A-Za-z0-9_-]{32,}\b/g },
+  { kind: "stripe_secret_key", confidence: "high", priority: 90, pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
+  // Preserve literal-assignment detection, including quoted passphrases.
+  // A narrowly recognized quoted handling-status description is not the
+  // same as a literal assignment; classify that ambiguous prose separately.
+  { kind: "credential_assignment", confidence: "high", priority: 85, pattern: /\b(?:password|passphrase|api[ _-]?key|access[ _-]?token|secret[ _-]?key|client[ _-]?secret)\s*(?:\bis\b|[:=])\s*(?:"[^"\r\n]{1,256}"|'[^'\r\n]{1,256}'|(?=[^\s,;]{8,256}(?:\s|[,;]|$))(?=[^\s,;]*[0-9!@#$%^&*+=])[A-Za-z0-9!@#$%^&*_.\-+=/]{8,256})/gi },
   { kind: "github_token", confidence: "high", priority: 90, pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{30,}\b/g },
   { kind: "aws_access_key", confidence: "high", priority: 90, pattern: new RegExp("\\b(?:" + "AK" + "IA|AS" + "IA)[A-Z0-9]{16}\\b", "g") },
   { kind: "bearer_token", confidence: "high", priority: 80, pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{32,}\b/g },
@@ -72,9 +79,11 @@ export function scanSecrets(input: string): SecretScanResult {
     for (const match of input.matchAll(def.pattern)) {
       const value = match[0];
       const start = match.index ?? 0;
+      const handlingDescription = def.kind === "credential_assignment"
+        && /\bis\s+(?:"(?:stored in (?:the |a )?secret manager|managed externally|configured externally|not logged|not committed)"|\x27(?:stored in (?:the |a )?secret manager|managed externally|configured externally|not logged|not committed)\x27)$/i.test(value);
       findings.push({
         kind: def.kind,
-        confidence: def.confidence,
+        confidence: handlingDescription ? "medium" : def.confidence,
         start,
         end: start + value.length,
         redaction: `[redacted_secret:${def.kind}]`,
@@ -84,7 +93,8 @@ export function scanSecrets(input: string): SecretScanResult {
     }
   }
 
-  findings.sort((a, b) => b.priority - a.priority || a.start - b.start);
+  const confidenceRank = { high: 2, medium: 1, low: 0 };
+  findings.sort((a, b) => confidenceRank[b.confidence] - confidenceRank[a.confidence] || b.priority - a.priority || a.start - b.start);
   const selected: InternalFinding[] = [];
   for (const finding of findings) {
     if (selected.some((existing) => finding.start < existing.end && finding.end > existing.start)) continue;

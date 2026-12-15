@@ -2,7 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { readJsonl, appendJsonl, writeJsonl } from "./jsonl";
 import { ensureMemoryDirs } from "./paths";
-import { isTombstonedRecord } from "./tombstones";
+import { isTombstonedRecord, readDeletionTombstones } from "./tombstones";
 import { isMemoryRecord, type MemoryRecord } from "./types";
 
 const PATCH_CONTEXT_BRAND: unique symbol = Symbol("PatchApplyContext");
@@ -107,6 +107,30 @@ export function updateMemoryRecord(root: string, id: string, updater: (record: M
 
 export function unsafeUpdateMemoryRecord(root: string, id: string, updater: (record: MemoryRecord) => MemoryRecord): boolean {
   if (isTombstonedRecord(root, id)) return false;
+  return rewriteExistingMemoryRecord(root, id, updater);
+}
+
+/** Only the fixed privacy redaction operation may rewrite a tombstoned row.
+ * No caller-supplied updater, resurrection, or arbitrary field replacement.
+ * Called inside the governed patch workspace after the purge tombstone is
+ * established. Ordinary update/add guards remain unchanged.
+ */
+export function redactMemoryRecordForPrivacyPurge(root: string, id: string, context?: PatchApplyContext): boolean {
+  assertPatchContext(context);
+  const tombstones = readDeletionTombstones(root).filter(t => t.deleted_record_id === id);
+  if (tombstones.length !== 1 || tombstones[0]!.deletion_mode !== "privacy_purge") return false;
+  const tombstone = tombstones[0]!;
+  if (loadAllRecords(root).filter(record => record.id === id).length !== 1) return false;
+  return rewriteExistingMemoryRecord(root, id, record => ({
+    id: record.id, layer: record.layer, scope: { type: "global" }, statement: "[deleted]",
+    tags: [], evidence: [{ type: "deletion", ref: tombstone.id, note: "Content removed by privacy purge." }],
+    confidence: 0, stability: "low", created_at: record.created_at, updated_at: (tombstone.privacy_purged_at ?? tombstone.deleted_at).slice(0, 10),
+    review: { cadence_days: record.review.cadence_days, next_review: record.review.next_review, change_condition: "[privacy purged]" },
+    status: "deleted", supersedes: [], superseded_by: [], vault_ref: null,
+  }));
+}
+
+function rewriteExistingMemoryRecord(root: string, id: string, updater: (record: MemoryRecord) => MemoryRecord): boolean {
   for (const layer of ["L1", "L2"] as const) {
     const paths = ensureMemoryDirs(root);
     const file = layer === "L1" ? paths.memory.L1 : paths.memory.L2;

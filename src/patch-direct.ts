@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { addMemoryRecordFromPatch, loadAllRecords, PATCH_APPLY_CONTEXT, updateMemoryRecord } from "./store";
+import { addMemoryRecordFromPatch, loadAllRecords, PATCH_APPLY_CONTEXT, updateMemoryRecord, redactMemoryRecordForPrivacyPurge } from "./store";
 import { listCandidates, updateCandidateStatus } from "./inbox";
 import { classifyCaptureIntent } from "./capture-intent";
 import { decideTrustedAutoEvidenceEligibility } from "./auto-evidence-policy";
@@ -12,7 +12,7 @@ import { isAutoApplyEligibleCandidate } from "./trust";
 import { hasSemanticReviewLineage } from "./semantic-lineage";
 import { permitsSemanticAutoOperation, type SemanticAutoPermit } from "./semantic-auto-permit";
 import { semanticAutoCurrentStateAllowsNewAdd } from "./semantic-auto-current-state";
-import { semanticProposalSourceBindingMatches } from "./semantic-source-binding";
+import { semanticProposalSourceBindingMatches, hasSemanticFactRecordLineage, isSemanticFactEvidenceId } from "./semantic-source-binding";
 import { renderMemoryToDisk } from "./render";
 import { ensureMemoryDirs } from "./paths";
 import { writeVaultPromotionReport } from "./vaultPromotion";
@@ -42,6 +42,37 @@ function applyDecision(root: string, op: PatchOp, generatedBy: MemoryPatch["gene
   if (op.op === "add" && !op.record) return reject("malformed_operation", `Add operation ${op.op_id} is missing its record.`);
   if (op.op === "supersede" && (!op.target_id || !op.to_record)) return reject("malformed_operation", `Supersede operation ${op.op_id} is missing its target or replacement record.`);
   if (op.op === "reject_candidate" && !op.candidate_id) return reject("malformed_operation", `Reject-candidate operation ${op.op_id} is missing its candidate.`);
+  const incoming = op.record ?? op.to_record;
+  if (incoming && (hasSemanticFactRecordLineage(incoming)
+    || op.supportingEvidence?.some(ev => isSemanticFactEvidenceId(ev.id)))) {
+    if (op.op !== "add" || mode === "auto" || !explicitlySelected || generatedBy !== "curator"
+      || !op.candidate_id || !listCandidates(root).some(c => c.id === op.candidate_id
+        && c.status === "new" && c.evidence_refs.some(isSemanticFactEvidenceId))) {
+      return reject("capture_policy_hold", "Semantic fact requires a source-bound explicitly selected curator add.");
+    }
+    if (records.some(rec => rec.status === "active" && rec.scope.type === incoming.scope.type
+      && rec.scope.project === incoming.scope.project && rec.profile_id === incoming.profile_id
+      && rec.resource_id === incoming.resource_id && rec.statement === incoming.statement)) {
+      return reject("capture_policy_hold", "Exact statement already retained in this scope; review existing record.");
+    }
+  }
+  const existingFact = op.target_id ? byId.get(op.target_id) : undefined;
+  // No typed fact reclassification or replacement contract exists yet.
+  // Leave the existing fact intact; normal contest/deprecate/delete remains.
+  if (existingFact && hasSemanticFactRecordLineage(existingFact)
+    && (op.op === "supersede" || op.op === "add_exception")) {
+    return reject("capture_policy_hold", "Semantic fact replacement and directive-style exceptions require a separate governed contract.");
+  }
+  if (existingFact && hasSemanticFactRecordLineage(existingFact)
+    && (op.op === "update" || op.op === "update_stability" || op.op === "flag_for_review" || op.op === "decay")) {
+    const protectedFields = ["id","layer","scope","statement","evidence","tags","memory_kind","ruleType",
+      "authority_plane","policy_ratification","normalized_key","resource_id","profile_id","thread_id",
+      "applies_when","does_not_apply_when","known_exceptions","supersedes","superseded_by"] as const;
+    if (protectedFields.some(key => Object.hasOwn(op.updates ?? {}, key)
+      && JSON.stringify(op.updates?.[key]) !== JSON.stringify(existingFact[key]))) {
+      return reject("capture_policy_hold", "Semantic fact identity and non-directive provenance are immutable under field updates.");
+    }
+  }
   if (op.candidate_id && (op.op === "add" || op.op === "supersede")) {
     const matching = listCandidates(root).filter((item) => item.id === op.candidate_id);
     const candidate = matching.find((item) => item.status === "new");
@@ -198,8 +229,47 @@ function applyOp(root: string, patchId: string, op: PatchOp, now: string): void 
   if (op.op === "contest" || op.op === "uncontest") { if (!op.target_id) throw new Error(`Patch op ${op.op_id} missing target_id`); updateMemoryRecord(root, op.target_id, (record) => ({ ...record, status: op.op === "contest" ? "contested" : "active", evidence: op.reason ? [...record.evidence, { type: "manual", ref: patchId, note: op.reason }] : record.evidence, updated_at: now.slice(0, 10) }), PATCH_APPLY_CONTEXT); return; }
   if (op.op === "add_exception") { if (!op.target_id || !op.updates) throw new Error(`Patch op ${op.op_id} missing exception fields`); updateMemoryRecord(root, op.target_id, (record) => ({ ...record, applies_when: mergeUnique(record.applies_when, op.updates?.applies_when), does_not_apply_when: mergeUnique(record.does_not_apply_when, op.updates?.does_not_apply_when), known_exceptions: mergeUnique(record.known_exceptions, op.updates?.known_exceptions), updated_at: now.slice(0, 10) }), PATCH_APPLY_CONTEXT); return; }
   if (op.op === "delete") {
-    if (!op.target_id) throw new Error(`Patch op ${op.op_id} missing target_id`); const mode = op.deletion_mode ?? "audit_preserving"; const reason = op.deletion_reason ?? "other"; let foundContent = "";
-    updateMemoryRecord(root, op.target_id, (record) => { foundContent = JSON.stringify({ statement: record.statement, evidence: record.evidence, tags: record.tags }); const tombstone = createDeletionTombstone({ resource_id: mode === "privacy_purge" ? undefined : record.resource_id, profile_id: mode === "privacy_purge" ? undefined : record.profile_id, deleted_record_id: record.id, deletion_mode: mode, deletion_reason: reason, content: foundContent, now }); appendDeletionTombstone(root, tombstone); if (mode === "privacy_purge") { redactEvidenceForMemory(root, record.id); return { id: record.id, layer: record.layer, scope: { type: "global" as const }, statement: "[deleted]", tags: [], evidence: [{ type: "deletion", ref: tombstone.id, note: "Content removed by privacy purge." }], confidence: 0, stability: "low" as const, created_at: record.created_at, updated_at: now.slice(0, 10), review: { ...record.review, change_condition: "[privacy purged]" }, status: "deleted" as const, supersedes: [], superseded_by: [], vault_ref: null }; } return { ...record, status: "deleted" as const, updated_at: now.slice(0, 10) }; }, PATCH_APPLY_CONTEXT); return;
+    if (!op.target_id) throw new Error("Delete operation missing target");
+    const id = op.target_id;
+    const mode = op.deletion_mode ?? "audit_preserving";
+    const reason = op.deletion_reason ?? "other";
+    const targets = loadAllRecords(root).filter(record => record.id === id);
+    if (targets.length !== 1) throw new Error("Delete target identity is missing or ambiguous");
+    const record = targets[0]!;
+    const content = JSON.stringify({ statement: record.statement, evidence: record.evidence, tags: record.tags });
+    const proposedTombstone = createDeletionTombstone({
+      resource_id: mode === "privacy_purge" ? undefined : record.resource_id,
+      profile_id: mode === "privacy_purge" ? undefined : record.profile_id,
+      deleted_record_id: id, deletion_mode: mode, deletion_reason: reason, content, now,
+    });
+    if (mode === "privacy_purge") {
+      const tombstone = appendDeletionTombstone(root, proposedTombstone);
+      if (tombstone.deletion_mode !== "privacy_purge"
+        || !redactMemoryRecordForPrivacyPurge(root, id, PATCH_APPLY_CONTEXT)) {
+        throw new Error("Privacy purge canonical redaction failed");
+      }
+      redactEvidenceForMemory(root, id);
+      // Include the pre-redaction statement in the existing managed derivative
+      // cleanup, not in any durable diagnostic or exception message.
+      if (record.statement !== "[deleted]") purgeCorrelatedPrivacyArtifacts(root, id, [record.statement]);
+      const after = loadAllRecords(root).filter(item => item.id === id);
+      const tombstones = readDeletionTombstones(root).filter(item => item.deleted_record_id === id);
+      const evidence = readEvidenceRecords(root).filter(item => item.related_memory_ids.includes(id));
+      if (after.length !== 1 || after[0]!.status !== "deleted" || after[0]!.statement !== "[deleted]"
+        || after[0]!.evidence.length !== 1 || after[0]!.evidence[0]!.type !== "deletion"
+        || after[0]!.evidence[0]!.ref !== tombstone.id
+        || tombstones.length !== 1 || tombstones[0]!.deletion_mode !== "privacy_purge"
+        || evidence.some(item => item.redaction_status !== "deleted" || item.source_summary !== "[deleted]"
+          || item.source_excerpt !== undefined || item.excerpt_hash !== undefined)) {
+        throw new Error("Privacy purge postcondition failed");
+      }
+      return;
+    }
+    if (!updateMemoryRecord(root, id, item => ({ ...item, status: "deleted", updated_at: now.slice(0, 10) }), PATCH_APPLY_CONTEXT))
+      throw new Error("Audit deletion canonical update failed");
+    if (appendDeletionTombstone(root, proposedTombstone).deletion_mode !== "audit_preserving")
+      throw new Error("Audit deletion tombstone postcondition failed");
+    return;
   }
   if (op.op === "supersede") { if (!op.target_id || !op.to_record) throw new Error(`Patch op ${op.op_id} missing supersede fields`); const invalidationDate = op.to_record.created_at || now.slice(0, 10); const replacement = { ...op.to_record, supersedes: [...new Set([...(op.to_record.supersedes ?? []), op.target_id])], valid_from: op.to_record.valid_from ?? invalidationDate, updated_at: now.slice(0, 10) }; updateMemoryRecord(root, op.target_id, (record) => ({ ...record, status: "superseded", superseded_by: [...new Set([...record.superseded_by, replacement.id])], valid_to: record.valid_to ?? invalidationDate, invalidated_by: record.invalidated_by ?? replacement.id, validity_reason: record.validity_reason ?? `Superseded by ${replacement.id}.`, updated_at: now.slice(0, 10) }), PATCH_APPLY_CONTEXT); addMemoryRecordFromPatch(root, replacement); return; }
   if (op.op === "reject_candidate") { if (!op.candidate_id) throw new Error(`Patch op ${op.op_id} missing candidate_id`); updateCandidateStatus(root, op.candidate_id, "rejected"); return; }
@@ -236,7 +306,11 @@ export function applyPatchDirect(root: string, patch: MemoryPatch, options: Appl
   const status: MemoryPatch["status"] = applied_ops.length === 0 && skipped_ops.length > 0 ? "rejected_at_apply" : skipped_ops.length > 0 ? "partially_applied" : "applied";
   const appliedPatch: MemoryPatch = { ...executionPatch, status, applied_at: options.now, applied_ops, skipped_ops };
   const persistedPatch = redactPrivacyPatchForPersistence(appliedPatch, persistencePrivacyTargets, correlatedCandidateIds); writePatchFile(root, persistedPatch);
-  const appliedOps = executionPatch.ops.filter((op) => applied_ops.includes(op.op_id)); renderMemoryToDisk(root);
-  runPostMutationChecks({ root, patchId: patch.patch_id, ops: appliedOps, affectedRecordIds: affectedRecordIdsFromPatchOps(appliedOps), mode: postMutationModeFromOps(appliedOps), phase: "post_patch" });
+  const appliedOps = executionPatch.ops.filter((op) => applied_ops.includes(op.op_id));
+  const privacyProjectionTargets = appliedOps.flatMap(op =>
+    op.op === "delete" && op.deletion_mode === "privacy_purge" && op.target_id ? [op.target_id] : []);
+  renderMemoryToDisk(root, undefined, privacyProjectionTargets);
+  const findings = runPostMutationChecks({ root, patchId: patch.patch_id, ops: appliedOps, affectedRecordIds: affectedRecordIdsFromPatchOps(appliedOps), mode: postMutationModeFromOps(appliedOps), phase: "post_patch" });
+  if (appliedOps.some(op => op.op === "delete" && op.deletion_mode === "privacy_purge") && findings.some(f => f.severity === "error")) throw new Error("Privacy purge post-mutation validation failed");
   return persistedPatch;
 }

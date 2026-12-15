@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { deriveSemanticSourceIdentity, semanticEvidenceNote } from "./semantic-source-binding";
+import { deriveSemanticSourceIdentity, semanticEvidenceNote, isSemanticFactEvidenceId } from "./semantic-source-binding";
+import { scanSecrets, shouldBlockPersistence } from "./secret-scanner";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
@@ -219,7 +220,9 @@ function validSource(candidate: CaptureCandidate, evidence: EvidenceRecord): boo
     && candidate.evidence_ids[0] === evidence.id
     && candidate.source.ref === expectedRef
     && (candidate.source.type === "direct_user_instruction"
-      || candidate.source.type === "user_correction")
+      || candidate.source.type === "user_correction"
+      || (source.version === 2 && isSemanticFactEvidenceId(evidence.id)
+        && candidate.source.type === "direct_user_assertion"))
     && evidence.source_kind === "conversation"
     && evidence.notes === (source.version === 2 ? semanticEvidenceNote(evidence.id) : "capture_evidence_v1")
     && evidence.source_ref === expectedRef
@@ -347,6 +350,11 @@ export function verifyCandidateTranscriptSource(
     if (turns.length === 0) return held("user_turn_missing");
     if (turns.length > 1) return held("ambiguous_user_turn");
     const full = source.version === 2 ? turns[0]!.text : turns[0]!.text.trim();
+    // Recheck the full original turn for semantic sources, including content
+    // outside the selected proposition. Old persisted candidates do not
+    // grandfather a source that now fails the privacy gate.
+    if (source.version === 2 && shouldBlockPersistence(scanSecrets(full)))
+      return held("invalid_source_evidence");
     const excerpt = source.version === 2
       ? full.slice(source.proposition_start, source.proposition_end)
       : full.slice(0, 300).replace(/\s+/g, " ");

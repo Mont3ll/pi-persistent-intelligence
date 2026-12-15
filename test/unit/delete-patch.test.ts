@@ -8,11 +8,12 @@ import { applyPatch, readPatchFile } from "../../src/patch";
 import { readRuntimeContext, buildRetrievalContext, syncFtsIndex } from "../../src/retriever";
 import { renderMemoryToDisk } from "../../src/render";
 import { extractHardRules } from "../../src/rules";
-import { loadAllRecords, unsafeAddMemoryRecord } from "../../src/store";
+import { loadAllRecords, unsafeAddMemoryRecord, unsafeUpdateMemoryRecord } from "../../src/store";
 import { isTombstonedRecord, readDeletionTombstones } from "../../src/tombstones";
 import { MemoryFtsIndex } from "../../src/search/fts";
 import { runMemoryDiagnostics } from "../../src/diagnostics";
 import { recoverGovernanceTransactions } from "../../src/governance-recovery";
+import { readCanonicalGeneration } from "../../src/governance-generation";
 import type { EvidenceRecord, MemoryPatch, MemoryRecord } from "../../src/types";
 
 let dirs: string[] = [];
@@ -799,4 +800,57 @@ describe("delete patch", () => {
     expect(existsSync(join(dir, "rendered", "MEMORY.md"))).toBe(true);
     expect(readFileSync(join(dir, "rendered", "MEMORY.md"), "utf-8")).not.toContain("secret token");
   });
+});
+
+describe("privacy escalation of an audit tombstone", () => {
+  for (const [layer, scope] of [
+    ["L1", {type:"global"}], ["L2", {type:"global"}], ["L2", {type:"project",project:"example-project"}],
+  ] as const) {
+    test("durable audit-to-purge transition for " + layer + "/" + scope.type, () => {
+      const dir = root();
+      unsafeAddMemoryRecord(dir,record({layer,scope:{...scope},resource_id:"private-resource",profile_id:"private-profile"}));
+      appendEvidenceRecord(dir,evidence());
+      const now="2026-05-19T10:00:00.000Z", later="2026-05-19T11:00:00.000Z";
+      expect(applyPatch(dir,patch("audit_preserving"),{selectedOpIds:["op_001"],now}).applied_ops).toEqual(["op_001"]);
+      const original=readDeletionTombstones(dir)[0]!;
+      expect(original.deletion_mode).toBe("audit_preserving");
+      expect(loadAllRecords(dir)[0]?.statement).toContain("abc123");
+      expect(readCanonicalGeneration(dir)).toBe(1);
+      expect(unsafeUpdateMemoryRecord(dir,"mem_delete",r=>({...r,status:"active"}))).toBe(false);
+      const purge=patch("privacy_purge");
+      expect(()=>applyPatch(dir,purge,{selectedOpIds:["op_001"],now:later,faultAfterStage:"staged"})).toThrow();
+      expect(readCanonicalGeneration(dir)).toBe(1);
+      expect(readDeletionTombstones(dir)).toEqual([original]);
+      expect(loadAllRecords(dir)[0]?.statement).toContain("abc123");
+      expect(findEvidenceById(dir,"ev_1")?.redaction_status).toBe("none");
+      expect(()=>applyPatch(dir,purge,{selectedOpIds:["op_001"],now:later,faultAfterStage:"intent_written"})).toThrow();
+      expect(readCanonicalGeneration(dir)).toBe(1);
+      expect(loadAllRecords(dir)[0]?.statement).toContain("abc123");
+      const recovery=recoverGovernanceTransactions(dir,later);
+      expect(recovery.blocked).toEqual([]);
+      expect(recovery.completed).toHaveLength(1);
+      expect(readCanonicalGeneration(dir)).toBe(2);
+      const purged=loadAllRecords(dir)[0]!;
+      expect(purged.statement).toBe("[deleted]");
+      expect(purged.status).toBe("deleted");
+      expect(JSON.stringify(purged)).not.toContain("abc123");
+      expect(findEvidenceById(dir,"ev_1")?.source_summary).toBe("[deleted]");
+      expect(findEvidenceById(dir,"ev_1")?.redaction_status).toBe("deleted");
+      const tombs=readDeletionTombstones(dir);
+      expect(tombs).toHaveLength(1);
+      expect(tombs[0]).toMatchObject({id:original.id,deletion_mode:"privacy_purge",privacy_purged_at:later});
+      expect(tombs[0]?.resource_id).toBeUndefined();
+      expect(tombs[0]?.profile_id).toBeUndefined();
+      expect(purged.evidence[0]?.ref).toBe(original.id);
+      expect(unsafeUpdateMemoryRecord(dir,"mem_delete",r=>({...r,status:"active"}))).toBe(false);
+      const repeated={...purge,patch_id:"patch_explicit_repeat_purge"};
+      expect(applyPatch(dir,repeated,{selectedOpIds:["op_001"],now:later}).applied_ops).toEqual(["op_001"]);
+      expect(readCanonicalGeneration(dir)).toBe(3);
+      expect(readDeletionTombstones(dir)).toEqual(tombs);
+      expect(loadAllRecords(dir)).toEqual([purged]);
+      expect(applyPatch(dir,{...patch("audit_preserving"),patch_id:"patch_no_downgrade"},{selectedOpIds:["op_001"],now:later}).applied_ops).toEqual([]);
+      expect(readCanonicalGeneration(dir)).toBe(3);
+      expect(readDeletionTombstones(dir)).toEqual(tombs);
+    });
+  }
 });

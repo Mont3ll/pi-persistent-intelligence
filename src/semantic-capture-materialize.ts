@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { semanticGlobalCandidateId, semanticCandidateId, semanticEvidenceId, semanticReviewEvidenceId, semanticEvidenceNote, semanticTurnHasReviewEvidence } from "./semantic-source-binding";
+import { semanticGlobalCandidateId, semanticCandidateId, semanticEvidenceId, semanticReviewEvidenceId, semanticEvidenceNote, semanticTurnHasReviewEvidence, semanticFactEvidenceId, semanticFactKey, SEMANTIC_FACT_TAGS } from "./semantic-source-binding";
 import { buildSemanticCaptureSourceAttribution } from "./capture-provenance";
 import { appendEvidenceRecordIfMissing, readEvidenceRecords } from "./evidence";
 import { appendOrReinforceCandidate, normalizedPreferenceKey } from "./capture-recurrence";
@@ -7,6 +7,7 @@ import { listCandidates } from "./inbox";
 import { scoreMemoryWorth } from "./memory-worth";
 import { scanSecrets, shouldBlockPersistence } from "./secret-scanner";
 import { buildCandidateTrustMetadata } from "./trust";
+import { isTombstonedRecord } from "./tombstones";
 import type { OriginalTurn } from "./semantic-assessment";
 import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION, SEMANTIC_GLOBAL_CAPTURE_CLASSIFICATION, isGlobalSemanticReviewCandidate, isMixedSemanticReviewCandidate, type SemanticCapturePlan } from "./semantic-capture-plan";
 import type { CaptureCandidate } from "./types";
@@ -57,7 +58,10 @@ export function materializeSemanticCaptureCandidates(
   for (const entry of plan.entries) {
     const mixedReview = isMixedSemanticReviewCandidate(plan, entry);
     const globalReview = isGlobalSemanticReviewCandidate(plan, entry);
-    if ((!globalReview && !mixedReview && (plan.entries.length !== 1 || entry.route !== "durable_candidate")) || entry.automaticPromotionAuthorized
+    const factReview = entry.proposedMemoryKind === "fact" && entry.route === "review_required"
+      && entry.reason === "fact_requires_review" && entry.projectId === verifiedProjectId;
+    if ((entry.proposedMemoryKind !== undefined && !factReview)
+      || (!factReview && !globalReview && !mixedReview && (plan.entries.length !== 1 || entry.route !== "durable_candidate")) || entry.automaticPromotionAuthorized
       || (!globalReview && entry.projectId !== verifiedProjectId)
       || entry.originalSourceSha256 !== fullHash
       || !Number.isSafeInteger(entry.start) || !Number.isSafeInteger(entry.end)
@@ -73,16 +77,29 @@ export function materializeSemanticCaptureCandidates(
       fullHash, entry.start, entry.end, verifiedProjectId);
     const id = globalReview ? globalId : projectId;
     const otherId = globalReview ? projectId : globalId;
+    if (isTombstonedRecord(root, id.replace(/^cap_/, "mem_"))
+      || isTombstonedRecord(root, otherId.replace(/^cap_/, "mem_"))) {
+      result.rejected++;
+      continue;
+    }
+    const factId = semanticFactEvidenceId(id, fullHash, entry.start, entry.end);
+    const conflictingKind = factReview
+      ? evidenceRows.some(ev => ev.id === semanticEvidenceId(id, fullHash, entry.start, entry.end)
+        || ev.id === semanticReviewEvidenceId(id, fullHash, entry.start, entry.end))
+      : evidenceRows.some(ev => ev.id === factId);
+    if (conflictingKind) { result.held++; continue; }
     // A different scope interpretation of the same exact span is not a new
     // memory. Preserve existing source/evidence and record a review hold.
     if (current.has(otherId) || evidenceRows.some(ev =>
       ev.id === semanticEvidenceId(otherId, fullHash, entry.start, entry.end)
-      || ev.id === semanticReviewEvidenceId(otherId, fullHash, entry.start, entry.end))) {
+      || ev.id === semanticReviewEvidenceId(otherId, fullHash, entry.start, entry.end)
+      || ev.id === semanticFactEvidenceId(otherId, fullHash, entry.start, entry.end))) {
       mixedExisting = true;
       result.held++;
       continue;
     }
     const classification = globalReview ? SEMANTIC_GLOBAL_CAPTURE_CLASSIFICATION : SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION;
+    const trustClass = factReview ? "direct_user_assertion" as const : "direct_user_instruction" as const;
     const scope = globalReview ? "global" as const : "project" as const;
     const durability = globalReview ? "user_global" as const : "project" as const;
     if (current.has(id)) {
@@ -110,7 +127,7 @@ export function materializeSemanticCaptureCandidates(
     // Recover an interrupted singleton evidence write in its original
     // namespace rather than duplicate supporting evidence when the next
     // assessment is mixed. A separate non-supporting hold fences the turn.
-    const evidenceId = globalReview || evidenceRows.some(ev => ev.id === reviewId) ? reviewId
+    const evidenceId = factReview ? factId : globalReview || evidenceRows.some(ev => ev.id === reviewId) ? reviewId
       : evidenceRows.some(ev => ev.id === oldId) ? oldId
       : mixedReview || priorReview ? reviewId : oldId;
     // The semantic evidence namespace cannot collide with a legacy source
@@ -123,7 +140,7 @@ export function materializeSemanticCaptureCandidates(
       source_message_sha256: fullHash,
       source_identity_quality: capturedSource.identity_quality,
       source_ref: sourceRef, source_summary: entry.quote,
-      trust_class: "direct_user_instruction", polarity: "supports",
+      trust_class: trustClass, polarity: "supports",
       durability_signal: durability, related_memory_ids: [],
       scope_level: scope, ...(globalReview ? {} : { scope_ref: verifiedProjectId }),
       tags: ["semantic-capture", "source-span-v2"],
@@ -137,31 +154,34 @@ export function materializeSemanticCaptureCandidates(
       || ev.scope_level !== scope || ev.scope_ref !== (globalReview ? undefined : verifiedProjectId)
       || ev.durability_signal !== durability
       || ev.source_identity_quality !== capturedSource.identity_quality
-      || ev.source_kind !== "conversation" || ev.trust_class !== "direct_user_instruction"
+      || ev.source_kind !== "conversation" || ev.trust_class !== trustClass
       || ev.notes !== semanticEvidenceNote(evidenceId)) {
       result.rejected++;
       continue;
     }
-    const trust = buildCandidateTrustMetadata("direct_user_instruction", durability);
+    const trust = buildCandidateTrustMetadata(trustClass, durability);
     const candidate: CaptureCandidate = {
       id, created_at: now,
-      source: { type: "direct_user_instruction", ref: sourceRef },
-      text: entry.quote, tags: [...classification.tags],
+      source: { type: trustClass, ref: sourceRef },
+      text: entry.quote, tags: factReview ? [...SEMANTIC_FACT_TAGS] : [...classification.tags],
       evidence_refs: [ev.id], evidence_ids: [ev.id],
-      confidence: 0.9, status: "new", ruleType: classification.ruleType,
-      memory_kind: classification.memoryKind, worth_decision: worth.decision,
+      confidence: factReview ? 0.8 : 0.9, status: "new",
+      ...(factReview ? {normalized_key: semanticFactKey(verifiedProjectId, entry.quote)}
+        : {ruleType: classification.ruleType}),
+      memory_kind: factReview ? "fact" : classification.memoryKind, worth_decision: worth.decision,
       worth_score: worth.worth_score, worth_reasons: worth.reasons,
       ...trust,
       // No model-derived authority; subsequent independently verified
       // transcript and fresh semantic policy must grant it separately.
       promotion_eligibility: "review_only",
       capture_source: capturedSource,
-      capture_intent: classification.captureIntent,
+      ...(factReview ? {} : {capture_intent: classification.captureIntent}),
       scope_targets: [{
         type: scope, ...(globalReview ? {} : { project: verifiedProjectId }),
         confidence: 0.9, basis: ["semantic_source_span", "requires_transcript_proof"],
       }],
-      normalized_preference_key: normalizedPreferenceKey(entry.quote, classification.captureIntent),
+      normalized_preference_key: factReview ? semanticFactKey(verifiedProjectId, entry.quote)
+        : normalizedPreferenceKey(entry.quote, classification.captureIntent),
       source_session_ids: [original.sessionId],
       source_turn_ids: [`${original.sessionId}:${original.turnId}`],
     };

@@ -25,6 +25,7 @@ export type SemanticCaptureReason =
   | "uncertain_disposition"
   | "multi_proposition_requires_review"
   | "oversized_proposition"
+  | "fact_requires_review"
   | "model_abstained"
   | "untrusted_source";
 
@@ -34,6 +35,7 @@ export interface SemanticCaptureEntry {
   readonly quote: string;
   readonly route: SemanticCaptureRoute;
   readonly reason: SemanticCaptureReason;
+  readonly proposedMemoryKind?: "fact";
   /** Candidate source span, never model-authorized promotion. */
   readonly originalSourceSha256: string;
   readonly projectId?: string;
