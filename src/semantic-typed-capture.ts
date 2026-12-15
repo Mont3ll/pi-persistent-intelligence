@@ -37,7 +37,7 @@ export function planTypedSemanticCapture(original:OriginalTurn, reviewed:TypedSe
       if(entry.route==="daily_only"||entry.route==="not_memory")return entry;
       return Object.freeze({...entry,route:"review_required" as const,reason:"typed_kind_requires_review" as const});
     });
-    return Object.freeze({...plan,entries:Object.freeze(entries)});
+    return Object.freeze({...plan,typedReviewProjectId:projectId,entries:Object.freeze(entries)});
   }catch{return empty();}
 }
 export async function proposeTypedSemanticCapturePlan(original:OriginalTurn,projectId:string,adapter:SemanticAdapter):Promise<SemanticCapturePlan>{

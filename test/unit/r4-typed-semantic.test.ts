@@ -22,6 +22,11 @@ import {curateInbox} from "../../src/curator";
 import {applyPatch} from "../../src/patch";
 import {verifyCandidateTranscriptSource} from "../../src/transcript-proof";
 import {semanticAutoCurrentStateAllowsNewAdd} from "../../src/semantic-auto-current-state";
+import {promoteSemanticTurnAutomatically} from "../../src/semantic-auto-promote";
+import {issueSemanticAutoPermit,permitsSemanticAutoOperation} from "../../src/semantic-auto-permit";
+import {acquireGovernanceWriterLock} from "../../src/governance-writer-lock";
+import {recoverGovernanceTransactions} from "../../src/governance-recovery";
+import type {MemoryPatch} from "../../src/types";
 import {hasDirectiveAuthority} from "../../src/policy-authority";
 import {buildRetrievalContext} from "../../src/retriever";
 
@@ -149,7 +154,7 @@ describe("typed candidate retention, not automatic authorization",()=>{
    const legacy=planSemanticCapture(turn,validateSemanticProposal(req,envelope(req,[p])),f.projectId);
    expect(materializeSemanticCaptureCandidates(f.root,turn,legacy,f.projectId,now).created).toBe(0);
    expect(semanticAutoCurrentStateAllowsNewAdd(f.root,listCandidates(f.root)[0]!)).toBe(false);
-   expect(readEvidenceRecords(f.root)).toHaveLength(1);expect(readCanonicalGeneration(f.root)).toBe(0);
+   expect(readEvidenceRecords(f.root)).toHaveLength(2);expect(readCanonicalGeneration(f.root)).toBe(0);
   }finally{f.close();}
  });
  test("typed instruction review fences a genuine earlier untyped singleton without rewriting evidence",()=>{
@@ -174,7 +179,7 @@ describe("typed candidate retention, not automatic authorization",()=>{
    const plan=planTypedSemanticCapture(turn,review(turn,[proposition(text,"instruction",{scope:"global"})]),f.projectId);
    expect(plan.entries[0]?.reason).toBe("global_requires_review");
    expect(materializeSemanticCaptureCandidates(f.root,turn,plan,f.projectId,now).created).toBe(1);
-   const c=listCandidates(f.root)[0]!,e=readEvidenceRecords(f.root)[0]!;
+   const c=listCandidates(f.root)[0]!,e=readEvidenceRecords(f.root).find(e=>e.id===c.evidence_refs[0])!;
    expect(c.memory_kind).toBe("instruction");expect(c.scope_targets?.[0]?.type).toBe("global");
    expect(c.promotion_eligibility).toBe("review_only");expect(semanticAutoCurrentStateAllowsNewAdd(f.root,c)).toBe(false);
    expect(verifyCandidateTranscriptSource(c,e,f.trustedTranscriptOptions).verified).toBe(true);
@@ -191,10 +196,163 @@ describe("typed candidate retention, not automatic authorization",()=>{
     const plan=planTypedSemanticCapture(turn,review(turn,[proposition(fact,kind,changes)]),f.projectId);
     expect(plan.outcome).toBe("proposed");
     expect(materializeSemanticCaptureCandidates(f.root,turn,plan,f.projectId,now).created).toBe(0);
-    expect(readEvidenceRecords(f.root)).toHaveLength(0);expect(readCanonicalGeneration(f.root)).toBe(0);
+    const rows=readEvidenceRecords(f.root);
+    expect(rows).toHaveLength(1);expect(rows[0]).toMatchObject({trust_class:"agent_inference",polarity:"qualifies",related_memory_ids:[],
+      source_summary:"[semantic typed-turn review hold]",notes:"capture_evidence_semantic_review_turn_v1"});
+    expect(listCandidates(f.root)).toHaveLength(0);expect(readCanonicalGeneration(f.root)).toBe(0);
    }finally{f.close();}
   });
  }
+});
+
+describe("negative-only typed review turn fence",()=>{
+ const legacyPlan=(turn:OriginalTurn,projectId:string)=>{
+  const req=semanticRequest(turn),{kind:_kind,...p}=normalized(turn,turn.text,"instruction");
+  return planSemanticCapture(turn,validateSemanticProposal(req,envelope(req,[p])),projectId);
+ };
+ const autoOptions=(turn:OriginalTurn,f:ReturnType<typeof setup>)=>{
+  let calls=0;
+  return {calls:()=>calls,options:{root:f.root,original:turn,projectId:f.projectId,now,
+   trustedTranscriptOptions:f.trustedTranscriptOptions,adapter:{assess:async(req:SemanticRequest)=>{
+    calls++;const {kind:_kind,...p}=normalized(turn,turn.text,"instruction");return envelope(req,[p]);
+   }}}};
+ };
+ for(const [kind,changes] of [
+  ["instruction",{}],["fact",{}],["event",{}],["task",{}],["unknown",{}],
+  ["instruction",{scope:"global"}],["instruction",{endorsement:"quoted"}],
+  ["instruction",{duration:"bounded"}],["instruction",{disposition:"not_memory"}],
+ ] as const){
+  test("legacy-first conflicting review blocks actual legacy coordinator "+kind+JSON.stringify(changes),async()=>{
+   const turn=original(instruction),f=setup(turn);try{
+    const old=legacyPlan(turn,f.projectId);
+    expect(materializeSemanticCaptureCandidates(f.root,turn,old,f.projectId,now).created).toBe(1);
+    const before=listCandidates(f.root),candidate=before[0]!,evidence=readEvidenceRecords(f.root)[0]!;
+    expect(verifyCandidateTranscriptSource(candidate,evidence,f.trustedTranscriptOptions).verified).toBe(true);
+    expect(semanticAutoCurrentStateAllowsNewAdd(f.root,candidate)).toBe(true);
+    const typed=planTypedSemanticCapture(turn,review(turn,[proposition(instruction,kind,changes)]),f.projectId);
+    const run=()=>materializeSemanticCaptureCandidates(f.root,turn,typed,f.projectId,now);
+    expect(run().created).toBe(0);
+    const rows=readEvidenceRecords(f.root);
+    expect(rows).toHaveLength(2);expect(rows.find(e=>e.id===evidence.id)).toEqual(evidence);
+    expect(rows.find(e=>e.id.startsWith("ev_sem_review_turn_"))).toMatchObject({
+     source_session_id:turn.sessionId,source_turn_id:turn.turnId,source_message_sha256:sha(turn.text),
+     scope_ref:f.projectId,trust_class:"agent_inference",polarity:"qualifies",related_memory_ids:[],
+     source_summary:"[semantic typed-turn review hold]",
+    });
+    expect(listCandidates(f.root)).toEqual(before);
+    expect(run().created).toBe(0);expect(readEvidenceRecords(f.root)).toEqual(rows);
+    expect(semanticAutoCurrentStateAllowsNewAdd(f.root,candidate)).toBe(false);
+    const a=autoOptions(turn,f);
+    expect(await promoteSemanticTurnAutomatically(a.options)).toMatchObject({applied_ops:0,reason:"canonical_match_or_verification_requires_review"});
+    expect(a.calls()).toBe(1);expect(readCanonicalGeneration(f.root)).toBe(0);expect(loadActiveRecords(f.root)).toHaveLength(0);
+    expect(readEvidenceRecords(f.root)).toEqual(rows);expect(listCandidates(f.root)).toEqual(before);
+   }finally{f.close();}
+  });
+ }
+ for(const kind of ["event","task","unknown"] as const){
+  test("typed-first held route fences later legacy coordinator "+kind,async()=>{
+   const turn=original(instruction),f=setup(turn);try{
+    const typed=planTypedSemanticCapture(turn,review(turn,[proposition(instruction,kind)]),f.projectId);
+    expect(materializeSemanticCaptureCandidates(f.root,turn,typed,f.projectId,now).created).toBe(0);
+    expect(listCandidates(f.root)).toHaveLength(0);
+    const marker=readEvidenceRecords(f.root)[0]!;
+    expect(marker.id).toMatch(/^ev_sem_review_turn_/);
+    const a=autoOptions(turn,f);
+    expect(await promoteSemanticTurnAutomatically(a.options)).toMatchObject({applied_ops:0,candidates_created:1});
+    expect(a.calls()).toBe(1);
+    const candidate=listCandidates(f.root)[0]!;
+    expect(candidate.evidence_refs).toHaveLength(1);
+    expect(candidate.evidence_refs[0]).toMatch(/^ev_sem_review_/);
+    expect(candidate.evidence_refs[0]).not.toBe(marker.id);
+    expect(semanticAutoCurrentStateAllowsNewAdd(f.root,candidate)).toBe(false);
+    expect(readEvidenceRecords(f.root).find(e=>e.id===marker.id)).toEqual(marker);
+    expect(readCanonicalGeneration(f.root)).toBe(0);
+   }finally{f.close();}
+  });
+ }
+ test("genuine earlier permit remains operation-bound but governed application rejects after typed hold",()=>{
+  const turn=original(instruction),f=setup(turn);try{
+   const old=legacyPlan(turn,f.projectId);
+   expect(materializeSemanticCaptureCandidates(f.root,turn,old,f.projectId,now).created).toBe(1);
+   const candidate=listCandidates(f.root)[0]!,evidence=readEvidenceRecords(f.root)[0]!;
+   expect(semanticAutoCurrentStateAllowsNewAdd(f.root,candidate)).toBe(true);
+   const supervised=curateInbox(f.root,{now,mode:"supervised",minEvidenceCount:1,trustedTranscriptOptions:f.trustedTranscriptOptions});
+   const op={...supervised.ops.find(o=>o.candidate_id===candidate.id)!,default_selected:true};
+   expect(op.record?.statement).toBe(instruction);
+   const patch:MemoryPatch={...supervised,patch_id:supervised.patch_id+"_typed_review_issued_before",mode:"auto",ops:[op]};
+   const permit=issueSemanticAutoPermit({original:turn,first:old,second:old,candidate,evidence,projectId:f.projectId,proposalGeneration:0,patch,op});
+   if(!permit)throw Error("Expected genuine pre-review permit");
+   expect(permitsSemanticAutoOperation(permit,op,candidate,0)).toBe(true);
+   const typed=planTypedSemanticCapture(turn,review(turn,[proposition(instruction,"fact")]),f.projectId);
+   expect(materializeSemanticCaptureCandidates(f.root,turn,typed,f.projectId,now).created).toBe(0);
+   const rows=readEvidenceRecords(f.root);
+   expect(semanticAutoCurrentStateAllowsNewAdd(f.root,candidate)).toBe(false);
+   expect(permitsSemanticAutoOperation(permit,op,candidate,0)).toBe(true);
+   const receipt=applyPatch(f.root,patch,{now,expectedGeneration:0,selectedOpIds:[op.op_id],semanticAutoPermit:permit,trustedTranscriptOptions:f.trustedTranscriptOptions});
+   expect(receipt.applied_ops).toHaveLength(0);expect(receipt.skipped_ops.some(s=>s.reason==="capture_policy_hold")).toBe(true);
+   expect(readEvidenceRecords(f.root)).toEqual(rows);expect(loadActiveRecords(f.root)).toHaveLength(0);expect(readCanonicalGeneration(f.root)).toBe(0);
+  }finally{f.close();}
+ });
+ test("typed hold during fresh legacy assessment prevents actual write",async()=>{
+  const turn=original(instruction),f=setup(turn);try{
+   let calls=0;
+   const result=await promoteSemanticTurnAutomatically({root:f.root,original:turn,projectId:f.projectId,now,
+    trustedTranscriptOptions:f.trustedTranscriptOptions,adapter:{assess:async req=>{
+     if(++calls===2){
+      const typed=planTypedSemanticCapture(turn,review(turn,[proposition(instruction,"unknown")]),f.projectId);
+      expect(materializeSemanticCaptureCandidates(f.root,turn,typed,f.projectId,now).created).toBe(0);
+     }
+     const {kind:_kind,...p}=normalized(turn,instruction,"instruction");return envelope(req,[p]);
+    }}});
+   expect(calls).toBe(2);expect(result).toMatchObject({applied_ops:0,reason:"canonical_match_or_verification_requires_review"});
+   expect(readCanonicalGeneration(f.root)).toBe(0);expect(loadActiveRecords(f.root)).toHaveLength(0);
+   expect(readEvidenceRecords(f.root)).toHaveLength(2);
+  }finally{f.close();}
+ });
+ test("typed plan binds source and project; abstention, malformed span and sensitive original cannot accrue fence",()=>{
+  const turn=original(instruction),f=setup(turn);try{
+   const plan=planTypedSemanticCapture(turn,review(turn,[proposition(instruction,"unknown")]),f.projectId);
+   expect(materializeSemanticCaptureCandidates(f.root,{...turn,turnId:"other"},plan,f.projectId,now).rejected).toBeGreaterThan(0);
+   expect(materializeSemanticCaptureCandidates(f.root,turn,plan,"different-project",now).rejected).toBeGreaterThan(0);
+   expect(materializeSemanticCaptureCandidates(f.root,turn,{...plan,entries:[{...plan.entries[0]!,end:0}]},f.projectId,now).rejected).toBeGreaterThan(0);
+   const invalid=planTypedSemanticCapture(turn,review(turn,[proposition("not in original","unknown")]),f.projectId);
+   expect(materializeSemanticCaptureCandidates(f.root,turn,invalid,f.projectId,now).rejected).toBeGreaterThan(0);
+   const secret=original(instruction+" The password is "+["sk","test","FixtureOnly"+"0123456789".repeat(3)].join("_")+".");
+   const sensitive=planTypedSemanticCapture(secret,review(secret,[proposition(instruction,"unknown")]),f.projectId);
+   expect(materializeSemanticCaptureCandidates(f.root,secret,sensitive,f.projectId,now).rejected).toBeGreaterThan(0);
+   expect(readEvidenceRecords(f.root)).toHaveLength(0);expect(listCandidates(f.root)).toHaveLength(0);expect(readCanonicalGeneration(f.root)).toBe(0);
+  }finally{f.close();}
+ });
+ test("busy writer or pending durable intent cannot acknowledge a typed fence",()=>{
+  const turn=original(instruction),f=setup(turn);try{
+   const old=legacyPlan(turn,f.projectId),typed=planTypedSemanticCapture(turn,review(turn,[proposition(instruction,"unknown")]),f.projectId);
+   materializeSemanticCaptureCandidates(f.root,turn,old,f.projectId,now);
+   const before=readEvidenceRecords(f.root);
+   const lock=acquireGovernanceWriterLock(f.root,{transactionId:"synthetic_busy",now});
+   try{expect(()=>materializeSemanticCaptureCandidates(f.root,turn,typed,f.projectId,now)).toThrow();}
+   finally{lock.release();}
+   expect(readEvidenceRecords(f.root)).toEqual(before);
+   const patch=curateInbox(f.root,{now,mode:"supervised",minEvidenceCount:1,trustedTranscriptOptions:f.trustedTranscriptOptions});
+   expect(patch.ops).toHaveLength(1);
+   expect(()=>applyPatch(f.root,patch,{now,selectedOpIds:[patch.ops[0]!.op_id],trustedTranscriptOptions:f.trustedTranscriptOptions,faultAfterStage:"intent_written"})).toThrow();
+   expect(()=>materializeSemanticCaptureCandidates(f.root,turn,typed,f.projectId,now)).toThrow("Typed semantic review requires governance recovery");
+   expect(readEvidenceRecords(f.root)).toEqual(before);expect(readCanonicalGeneration(f.root)).toBe(0);
+   const recovery=recoverGovernanceTransactions(f.root,now);
+   expect(recovery.blocked).toEqual([]);expect(recovery.completed).toHaveLength(1);
+   expect(readCanonicalGeneration(f.root)).toBe(1);
+   const retained=loadActiveRecords(f.root);
+   expect(retained).toHaveLength(1);
+   materializeSemanticCaptureCandidates(f.root,turn,typed,f.projectId,now);
+   expect(loadActiveRecords(f.root)).toEqual(retained);expect(readCanonicalGeneration(f.root)).toBe(1);
+  }finally{f.close();}
+ });
+ test("untouched legacy whole-turn path still performs its genuine two-assessment add",async()=>{
+  const turn=original(instruction),f=setup(turn);try{
+   const a=autoOptions(turn,f);
+   expect(await promoteSemanticTurnAutomatically(a.options)).toMatchObject({applied_ops:1,status:"applied"});
+   expect(a.calls()).toBe(2);expect(loadActiveRecords(f.root)).toHaveLength(1);expect(readCanonicalGeneration(f.root)).toBe(1);
+  }finally{f.close();}
+ });
 });
 
 describe("separate typed benchmark protocol",()=>{

@@ -48,6 +48,9 @@ export interface SemanticCapturePlan {
   readonly sourceTurnId: string;
   readonly sourceSha256: string;
   readonly outcome: "proposed" | "abstain";
+  /** Negative-only: an explicit validated typed proposal requests a turn
+   * review fence, even if none of its propositions can accrue. */
+  readonly typedReviewProjectId?: string;
   readonly entries: readonly SemanticCaptureEntry[];
   readonly canonicalWrites: 0;
   readonly automaticPromotionAuthorized: false;

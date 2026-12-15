@@ -8,6 +8,8 @@ import { scoreMemoryWorth } from "./memory-worth";
 import { scanSecrets, shouldBlockPersistence } from "./secret-scanner";
 import { buildCandidateTrustMetadata } from "./trust";
 import { isTombstonedRecord } from "./tombstones";
+import { acquireGovernanceWriterLock } from "./governance-writer-lock";
+import { listTransactionIds, readTransactionManifest } from "./governance-transaction";
 import type { OriginalTurn } from "./semantic-assessment";
 import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION, SEMANTIC_GLOBAL_CAPTURE_CLASSIFICATION, isGlobalSemanticReviewCandidate, isMixedSemanticReviewCandidate, isTypedInstructionReviewCandidate, type SemanticCapturePlan } from "./semantic-capture-plan";
 import type { CaptureCandidate } from "./types";
@@ -46,13 +48,76 @@ export function materializeSemanticCaptureCandidates(
     || shouldBlockPersistence(scanSecrets(original.text))) {
     return { ...result, rejected: plan.entries.length || 1 };
   }
+  // A typed plan is a negative-only review request bound to the original
+  // project and exact turn. Validate all spans before persisting a hold.
+  // Do not use a reason string or whether an entry accrues as the fence gate.
+  if (plan.typedReviewProjectId !== undefined) {
+    if (plan.typedReviewProjectId !== verifiedProjectId || !original.text || original.text.length > 32_000
+      || plan.automaticPromotionAuthorized !== false || plan.canonicalWrites !== 0
+      || !Array.isArray(plan.entries) || !plan.entries.length || plan.entries.length > 12
+      || plan.entries.some((entry, index) => entry.originalSourceSha256 !== fullHash
+        || entry.automaticPromotionAuthorized !== false
+        || (entry.projectId !== undefined && entry.projectId !== verifiedProjectId)
+        || entry.route === "durable_candidate"
+        || !Number.isSafeInteger(entry.start) || !Number.isSafeInteger(entry.end)
+        || entry.start < 0 || entry.end <= entry.start || entry.end > original.text.length
+        || original.text.slice(entry.start, entry.end) !== entry.quote
+        || (index > 0 && entry.start < plan.entries[index - 1]!.end))) {
+      return { ...result, rejected: plan.entries.length || 1 };
+    }
+    // Serialize typed fence publication with governed writers. An incomplete
+    // transaction may later replace the evidence file from its workspace;
+    // require explicit recovery first rather than acknowledge a lost hold.
+    // No wait/retry or claim of general cross-process capture serialization.
+    const lock = acquireGovernanceWriterLock(root, { transactionId: "__typed_semantic_review__", now });
+    try {
+      if (listTransactionIds(root).some(id => readTransactionManifest(root, id)?.stage !== "complete"))
+        throw new Error("Typed semantic review requires governance recovery");
+      return materializeChecked(root, original, plan, verifiedProjectId, now, fullHash, result, true);
+    } finally { lock.release(); }
+  }
+  return materializeChecked(root, original, plan, verifiedProjectId, now, fullHash, result, false);
+}
+
+/** The same non-supporting identity is used for old mixed-turn holds and
+ * explicit typed holds. Never rewrite an existing marker or attach it to a
+ * candidate as support. Source metadata is retained, not the source quote.
+ */
+function appendTurnReviewFence(root:string,original:OriginalTurn,fullHash:string,projectId:string,now:string,typed:boolean):void {
+  const id = "ev_sem_review_turn_" + createHash("sha256").update(JSON.stringify([
+    "mixed-review-turn-v1", original.sessionId, original.turnId, fullHash, projectId,
+  ])).digest("hex").slice(0,24);
+  const row = appendEvidenceRecordIfMissing(root,{
+    id, resource_id:"curation", profile_id:"legacy-default", created_at:now,
+    source_kind:"conversation", source_session_id:original.sessionId, source_turn_id:original.turnId,
+    source_message_sha256:fullHash, source_ref:`session:${original.sessionId}:turn:${original.turnId}`,
+    source_summary:typed?"[semantic typed-turn review hold]":"[semantic mixed-turn review hold]",
+    trust_class:"agent_inference", polarity:"qualifies", related_memory_ids:[],
+    scope_level:"project",scope_ref:projectId,tags:["semantic-review-fence"],
+    notes:"capture_evidence_semantic_review_turn_v1",
+  });
+  if(row.source_session_id!==original.sessionId||row.source_turn_id!==original.turnId
+    ||row.source_message_sha256!==fullHash||row.source_ref!==`session:${original.sessionId}:turn:${original.turnId}`
+    ||row.scope_level!=="project"||row.scope_ref!==projectId||row.trust_class!=="agent_inference"
+    ||row.polarity!=="qualifies"||row.related_memory_ids.length!==0
+    ||row.redaction_status!=="none"||row.notes!=="capture_evidence_semantic_review_turn_v1")
+    throw new Error("Semantic review fence identity mismatch");
+}
+
+function materializeChecked(root:string,original:OriginalTurn,plan:SemanticCapturePlan,
+  verifiedProjectId:string,now:string,fullHash:string,result:SemanticMaterializationSummary,
+  typed:boolean):SemanticMaterializationSummary {
   const evidenceRows = readEvidenceRecords(root);
   // Conservatively block recapture of a source turn with purged evidence.
   if (evidenceRows.some(ev => ev.source_message_sha256 === fullHash
     && ev.source_session_id === original.sessionId && ev.source_turn_id === original.turnId
     && (ev.redaction_status === "deleted" || ev.redaction_status === "redacted")))
     return { ...result, rejected: plan.entries.length || 1 };
-  const priorReview = semanticTurnHasReviewEvidence(evidenceRows, original.sessionId, original.turnId, fullHash);
+  // Publish the negative fence FIRST. A held unsupported kind, conflicting
+  // evidence, duplicate candidate or worth rejection must not bypass it.
+  // If the fence write throws, no typed candidate accrual is attempted.
+  if (typed) appendTurnReviewFence(root,original,fullHash,verifiedProjectId,now,true);
+  const priorReview = typed || semanticTurnHasReviewEvidence(evidenceRows, original.sessionId, original.turnId, fullHash);
   const current = new Set(listCandidates(root).map(candidate => candidate.id));
   let mixedExisting = false;
   for (const entry of plan.entries) {
@@ -197,19 +262,7 @@ export function materializeSemanticCaptureCandidates(
   // proposition or a source-authorizing evidence record.
   if (mixedExisting && !semanticTurnHasReviewEvidence(readEvidenceRecords(root),
     original.sessionId, original.turnId, fullHash)) {
-    appendEvidenceRecordIfMissing(root, {
-      id: "ev_sem_review_turn_" + createHash("sha256").update(JSON.stringify([
-        "mixed-review-turn-v1", original.sessionId, original.turnId, fullHash, verifiedProjectId,
-      ])).digest("hex").slice(0, 24),
-      resource_id: "curation", profile_id: "legacy-default", created_at: now,
-      source_kind: "conversation", source_session_id: original.sessionId,
-      source_turn_id: original.turnId, source_message_sha256: fullHash,
-      source_ref: `session:${original.sessionId}:turn:${original.turnId}`,
-      source_summary: "[semantic mixed-turn review hold]",
-      trust_class: "agent_inference", polarity: "qualifies", related_memory_ids: [],
-      scope_level: "project", scope_ref: verifiedProjectId,
-      tags: ["semantic-review-fence"], notes: "capture_evidence_semantic_review_turn_v1",
-    });
+    appendTurnReviewFence(root,original,fullHash,verifiedProjectId,now,false);
   }
   return result;
 }
