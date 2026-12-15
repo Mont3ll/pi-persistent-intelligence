@@ -1,6 +1,6 @@
 import { loadActiveRecords } from "./store";
 import { readEvidenceRecords } from "./evidence";
-import { isSemanticReviewEvidenceId, semanticTurnHasReviewEvidence } from "./semantic-source-binding";
+import { isSemanticReviewEvidenceId, semanticTurnHasReviewEvidence, semanticCandidateCoversWholeTurn, semanticTurnHasPartialEvidence } from "./semantic-source-binding";
 import { matchCandidateToRecords } from "./matching";
 import { verifyCandidate } from "./verifier";
 import { getCandidateMemoryKey } from "./memory-key";
@@ -32,9 +32,12 @@ export function semanticAutoCurrentStateAllowsNewAdd(
     || !candidate.scope_targets[0].project) return false;
 
   const source = candidate.capture_source;
+  if (!semanticCandidateCoversWholeTurn(candidate)) return false;
+  const evidence = readEvidenceRecords(root);
   if (candidate.evidence_refs.some(isSemanticReviewEvidenceId)
     || candidate.evidence_ids?.some(isSemanticReviewEvidenceId)
-    || semanticTurnHasReviewEvidence(readEvidenceRecords(root), source.session_id, source.turn_id, source.original_message_sha256)) return false;
+    || semanticTurnHasReviewEvidence(evidence, source.session_id, source.turn_id, source.original_message_sha256)
+    || semanticTurnHasPartialEvidence(evidence, source.session_id, source.turn_id, source.original_message_sha256)) return false;
 
   // Source-v2 in this lane always materializes the same classification.
   // Tags, rule type and profile participate in canonical identity; simply

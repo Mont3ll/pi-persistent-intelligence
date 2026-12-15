@@ -71,6 +71,12 @@ export async function promoteSemanticTurnAutomatically(
   if (materialized.rejected || materialized.created + materialized.already_present !== 1)
     return held("semantic_candidate_not_materialized");
   const created = materialized.created;
+  // Accrual remains available for exact subspans, but a model's singleton
+  // result is not proof that the original turn contained no other context.
+  // No additional inference or permit is needed for a deterministic hold.
+  if (firstEntry.start !== 0 || firstEntry.end !== original.text.length
+    || firstEntry.quote !== original.text)
+    return held("semantic_partial_turn_requires_review", created);
   const fullHash = createHash("sha256").update(original.text).digest("hex");
   const candidateId = semanticCandidateId(original.sessionId, original.turnId,
     fullHash, firstEntry.start, firstEntry.end, projectId);

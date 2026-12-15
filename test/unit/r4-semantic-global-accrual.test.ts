@@ -105,7 +105,8 @@ describe("R4 global review accrual and scope integrity", () => {
   test("project-to-global reassessment leaves original identity and durable automatic hold", async () => {
     const f = fixture();
     try {
-      await f.run([q], [{ ...q, scope: "global" }]);
+      expect((await f.run([q])).reason).toBe("semantic_partial_turn_requires_review");
+      await f.run([{ ...q, scope: "global" }]);
       expect(listCandidates(f.root)).toHaveLength(1);
       expect(readEvidenceRecords(f.root).filter(e => e.polarity === "supports")).toHaveLength(1);
       expect(readEvidenceRecords(f.root).some(e => e.id.startsWith("ev_sem_review_turn_"))).toBe(true);

@@ -26,7 +26,9 @@ const policy = "For this project, always run the lapis integrity audit.";
 const original: OriginalTurn = {
   sessionId: "semantic-race-session",
   turnId: "semantic-race-user-A",
-  text: "This is an unrelated implementation report. ".repeat(12) + policy,
+  // Whole-turn fixture keeps all existing conflict/generation/permit checks
+  // reachable after the independent negative-only source coverage fence.
+  text: policy,
 };
 
 function setup() {
