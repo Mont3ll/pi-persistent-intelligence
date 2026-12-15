@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -39,19 +41,52 @@ describe("SessionStore", () => {
     expect(store.size()).toBe(0);
   });
 
-  test("syncs sessions from custom dir via env override", () => {
-    // We can't easily override the global session dir without mocking,
-    // but we can test that sync() runs without error and size() returns 0
-    // in a clean env (no actual ~/.pi/agent/sessions for this dir).
+  test("syncs only synthetic active and archived sessions in an isolated home", () => {
     const root = tempRoot();
-    const store = new SessionStore(root);
-    store.load();
-    const { added, updated, removed } = store.sync();
-    // In CI / fresh env, this may be 0 or > 0 depending on machine state.
-    // Just verify the operation runs cleanly.
-    expect(added).toBeGreaterThanOrEqual(0);
-    expect(updated).toBeGreaterThanOrEqual(0);
-    expect(removed).toBeGreaterThanOrEqual(0);
+    const home = join(root, "home");
+    const project = join(root, "project");
+    mkdirSync(project, { recursive: true });
+    const active = makeSessionFile(join(home, ".pi", "agent", "sessions", "fixture"), "active-fixture", project, "Active synthetic session.");
+    const archived = makeSessionFile(join(home, ".pi", "agent", "sessions-archive", "fixture"), "archive-fixture", project, "Archived synthetic session.");
+    // parser.ts resolves its default directories at module initialization.
+    // Changing HOME in the shared test process after import is too late
+    // and mutating global env would contaminate unrelated tests.
+    const modulePath = fileURLToPath(new URL("../../../src/sessions/store.ts", import.meta.url));
+    const script = `
+      import assert from "node:assert/strict";
+      import { homedir } from "node:os";
+      import { appendFileSync, unlinkSync } from "node:fs";
+      assert.equal(homedir(), ${JSON.stringify(home)});
+      const { SessionStore } = await import(${JSON.stringify(modulePath)});
+      const store = new SessionStore(${JSON.stringify(root)});
+      store.load();
+      assert.equal(store.size(), 0);
+      assert.deepEqual(store.sync(), {added:2,updated:0,removed:0});
+      assert.equal(store.size(), 2);
+      assert.equal(store.get("active-fixture")?.file, ${JSON.stringify(active)});
+      assert.equal(store.get("active-fixture")?.archived, false);
+      assert.equal(store.get("archive-fixture")?.file, ${JSON.stringify(archived)});
+      assert.equal(store.get("archive-fixture")?.archived, true);
+      assert.deepEqual(store.sync(), {added:0,updated:0,removed:0});
+      appendFileSync(${JSON.stringify(active)}, "\\n");
+      assert.deepEqual(store.sync(), {added:0,updated:1,removed:0});
+      unlinkSync(${JSON.stringify(archived)});
+      assert.deepEqual(store.sync(), {added:0,updated:0,removed:1});
+      const reloaded = new SessionStore(${JSON.stringify(root)});
+      reloaded.load();
+      assert.equal(reloaded.size(), 1);
+      assert.equal(reloaded.get("active-fixture")?.file, ${JSON.stringify(active)});
+      assert.equal(reloaded.get("archive-fixture"), null);
+    `;
+    const child = spawnSync(process.execPath, ["-e", script], {
+      cwd: root,
+      env: { HOME: home, USERPROFILE: home, TMPDIR: root, PATH: process.env.PATH ?? "" },
+      encoding: "utf8",
+      timeout: 4000,
+    });
+    if (child.error) throw child.error;
+    if (child.status !== 0) throw new Error("Isolated session sync failed: " + child.stderr);
+    expect(child.status).toBe(0);
   });
 
   test("search returns empty for no records", () => {

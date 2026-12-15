@@ -16,18 +16,18 @@ function read(path:string,limit:number) {
 }
 try {
   const [action,protocol,first,second,approval]=process.argv.slice(2);
-  if(protocol!=="propositions"&&protocol!=="canonical-relations-v1")throw Error("invalid_protocol");
-  const canonical=protocol==="canonical-relations-v1";
+  if(protocol!=="propositions"&&protocol!=="canonical-relations-v1"&&protocol!=="propositions-quote-v1")throw Error("invalid_protocol");
+  const canonical=protocol==="canonical-relations-v1",quoteOnly=protocol==="propositions-quote-v1";
   if(!first||!second)throw Error("invalid_arguments");
   if(action==="describe") {
     if(process.argv.length!==6||(second!=="development"&&second!=="holdout"))throw Error("invalid_arguments");
     const gold=read(first,8_000_000);
-    const summary=canonical?describeCanonicalBenchmarkRun(gold,second):describeSubscriptionPropositionRun(gold,second);
+    const summary=canonical?describeCanonicalBenchmarkRun(gold,second):describeSubscriptionPropositionRun(gold,second,quoteOnly);
     process.stdout.write(JSON.stringify(summary,null,2)+"\n");
   } else {
     if((action!=="prepare"&&action!=="run")||process.argv.length!==(action==="prepare"?6:7))throw Error("invalid_arguments");
     const manifestRaw=read(first,16_384),goldRaw=read(second,8_000_000);
-    const summary=canonical?prepareSubscriptionCanonicalRun(manifestRaw,goldRaw):prepareSubscriptionPropositionRun(manifestRaw,goldRaw);
+    const summary=canonical?prepareSubscriptionCanonicalRun(manifestRaw,goldRaw):prepareSubscriptionPropositionRun(manifestRaw,goldRaw,quoteOnly);
     if(action==="prepare")process.stdout.write(JSON.stringify(summary,null,2)+"\n");
     else {
       if(!approval||approval!==summary.fingerprint)throw Error("approval_mismatch");
@@ -38,14 +38,14 @@ try {
         subscriptionCredentials(manifest.authFile);
         const home=join(directory,"home"),tmp=join(directory,"tmp");
         mkdirSync(home,{mode:0o700});mkdirSync(tmp,{mode:0o700});
-        return commandJsonAdapter<R>(process.execPath,[worker,"--subscription",...(canonical?["--canonical"]:[])],60_000,
+        return commandJsonAdapter<R>(process.execPath,[worker,"--subscription",...(canonical?["--canonical"]:quoteOnly?["--quote"]:[])],60_000,
           {PATH:"/usr/bin:/bin",HOME:home,TMPDIR:tmp,PI_R4_PI_PROVIDER:manifest.provider,
            PI_R4_PI_MODEL:manifest.model,PI_R4_SUBSCRIPTION_AUTH_FILE:manifest.authFile},directory);
       };
       const input={manifestRaw,goldRaw,approvedFingerprint:approval};
       const report=canonical
         ?await runApprovedSubscriptionCanonicalRun({...input,createAdapter:factory<CanonicalContextRequest>})
-        :await runApprovedSubscriptionPropositionRun({...input,createAdapter:factory<SemanticRequest>});
+        :await runApprovedSubscriptionPropositionRun({...input,createAdapter:factory<SemanticRequest>},quoteOnly);
       process.stdout.write(JSON.stringify(report,null,2)+"\n");
       if(!report.complete)process.exitCode=2;
     }

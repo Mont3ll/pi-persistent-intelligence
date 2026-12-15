@@ -16,15 +16,15 @@ const exact=(v:Record<string,unknown>,keys:readonly string[])=>Object.keys(v).le
 type OAuth=Record<string,unknown>&{type:"oauth";access:string;refresh:string;expires:number};
 type Operation={signal?:AbortSignal};
 /** Strict benchmark-only proposition envelope. The source and instructions
- * must be exactly those produced by the unchanged accepted constructor. */
-export function parseSubscriptionPropositionRequest(raw:unknown):SemanticRequest {
+ * must be exactly those produced by the explicitly selected constructor. */
+export function parseSubscriptionPropositionRequest(raw:unknown,quoteOnly=false):SemanticRequest {
   if(!obj(raw)||!exact(raw,["version","source","instructions"])||raw.version!==1||!obj(raw.source)
     ||!exact(raw.source,["role","sessionId","turnId","hash","text"])
     ||raw.source.role!=="user"||raw.source.sessionId!=="benchmark-session"
     ||typeof raw.source.turnId!=="string"||!/^case-(?:[1-9]|[1-9][0-9]|[1-4][0-9]{2}|500)$/.test(raw.source.turnId)
     ||typeof raw.source.text!=="string"||!raw.source.text.trim()||raw.source.text.length>32_000
     ||scanSecrets(raw.source.text).hasHighConfidenceSecret)throw error();
-  const req=semanticRequest({sessionId:raw.source.sessionId,turnId:raw.source.turnId,text:raw.source.text});
+  const req=semanticRequest({sessionId:raw.source.sessionId,turnId:raw.source.turnId,text:raw.source.text},quoteOnly?"quotes":"offsets");
   if(raw.source.hash!==req.source.hash||raw.instructions!==req.instructions)throw error();
   return req;
 }

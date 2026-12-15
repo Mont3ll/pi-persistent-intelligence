@@ -30,6 +30,9 @@ export interface SemanticAdapter { assess(req: SemanticRequest): Promise<unknown
 
 type Anchor = Readonly<{ text: string; hash: string; sessionId: string; turnId: string }>;
 const originalAnchors = new WeakMap<SemanticRequest, Anchor>();
+// Experimental quote-only wire requests are explicitly constructed locally.
+// The default request and its existing consumers remain byte-identical.
+const quoteRequests = new WeakSet<SemanticRequest>();
 const hash = (s: string): string => createHash("sha256").update(s).digest("hex");
 const obj = (x: unknown): x is Record<string, unknown> => x !== null && typeof x === "object" && !Array.isArray(x);
 const choice = (x: unknown, opts: readonly string[]): boolean => typeof x === "string" && opts.includes(x);
@@ -90,7 +93,8 @@ function snapshotModelData(raw: unknown): unknown {
 }
 
 
-export function semanticRequest(turn: OriginalTurn): SemanticRequest {
+export function semanticRequest(turn: OriginalTurn, format: "offsets" | "quotes" = "offsets"): SemanticRequest {
+  if (format !== "offsets" && format !== "quotes") throw new Error("invalid_semantic_format");
   if (!turn.sessionId || !turn.turnId || !turn.text || turn.text.length > 32_000)
     throw new Error("invalid_original_turn");
   // Capture independent primitive values BEFORE any adapter obtains the request.
@@ -104,8 +108,13 @@ export function semanticRequest(turn: OriginalTurn): SemanticRequest {
       "Return exactly one JSON object, with only these four keys: version, sourceHash, outcome, propositions.",
       "version must be the number 1; sourceHash must copy source.hash exactly.",
       'outcome must be exactly "proposed" or "abstain". Use "proposed" for 1 to 12 propositions; use "abstain" with an empty propositions array.',
-      "Every proposition must be an object with exactly these seven keys: start, end, quote, disposition, endorsement, duration, scope.",
-      "Extract atomic propositions and exact UTF-16 [start,end) source spans.",
+      ...(format === "quotes" ? [
+        "Every proposition must be an object with exactly these five keys: quote, disposition, endorsement, duration, scope.",
+        "Extract atomic propositions as exact, nonoverlapping quotations from source.text. Each quote must occur exactly once in source.text. Do not supply character offsets; PI will calculate them.",
+      ] : [
+        "Every proposition must be an object with exactly these seven keys: start, end, quote, disposition, endorsement, duration, scope.",
+        "Extract atomic propositions and exact UTF-16 [start,end) source spans.",
+      ]),
       "Quote must equal the original substring. Label durable/temporary/uncertain/not_memory,",
       "direct_user/quoted/reported/unknown endorsement, standing/bounded/unknown duration,",
       "and project/global/session/unknown scope. Abstain if uncertain.",
@@ -113,6 +122,7 @@ export function semanticRequest(turn: OriginalTurn): SemanticRequest {
     ].join(" "),
   });
   originalAnchors.set(req, anchor);
+  if (format === "quotes") quoteRequests.add(req);
   return req;
 }
 
@@ -125,7 +135,7 @@ export const SEMANTIC_DIAGNOSTICS = Object.freeze([
   "proposition_shape","proposition_fields","span_offset_type","span_range",
   "span_quote_type","span_quote_mismatch_unique","span_quote_mismatch_repeated",
   "span_quote_mismatch_absent","label_disposition","label_endorsement","label_duration",
-  "label_scope","overlapping_spans",
+  "label_scope","overlapping_spans","quote_not_found","quote_not_unique",
 ] as const);
 export type SemanticDiagnostic = typeof SEMANTIC_DIAGNOSTICS[number];
 export function isSemanticDiagnostic(value:unknown):value is SemanticDiagnostic {
@@ -211,6 +221,52 @@ export function inspectSemanticProposal(req:SemanticRequest,raw:unknown):Readonl
 }
 export function validateSemanticProposal(req:SemanticRequest,raw:unknown):SemanticReview {
   return inspectSemanticProposal(req,raw).review;
+}
+
+/** Experimental wire format: the model supplies exact quotations, not offsets.
+ * Never salvage a rejected legacy response. Strictly validate this explicitly
+ * selected format, derive UTF-16 spans from the independent anchor, then pass
+ * the complete normalized envelope through the existing strict validator.
+ * Unique source attribution is not proof of completeness, truth or authority.
+ */
+export function inspectQuoteSemanticProposal(req:SemanticRequest,raw:unknown):Readonly<{
+  review:SemanticReview; diagnostic:SemanticDiagnostic;
+}> {
+  const reject=(reason:string,diagnostic:SemanticDiagnostic)=>
+    Object.freeze({review:abstain(reason),diagnostic});
+  try {
+    const anchor=originalAnchors.get(req);
+    if(!quoteRequests.has(req)||!anchor||req.source.text!==anchor.text||req.source.hash!==anchor.hash
+      ||req.source.sessionId!==anchor.sessionId||req.source.turnId!==anchor.turnId
+      ||req.source.role!=="user"||hash(anchor.text)!==anchor.hash)
+      return reject("untrusted_source_anchor","untrusted_source_anchor");
+    const data=snapshotModelData(raw);
+    if(!obj(data))return reject("invalid_envelope","envelope_shape");
+    if(Object.keys(data).some(k=>!["version","sourceHash","outcome","propositions"].includes(k)))
+      return reject("invalid_envelope","envelope_fields");
+    if(data.version!==1)return reject("invalid_envelope","envelope_version");
+    if(data.sourceHash!==anchor.hash)return reject("invalid_envelope","envelope_source_hash");
+    if(!choice(data.outcome,["proposed","abstain"]))return reject("invalid_envelope","envelope_outcome");
+    if(!Array.isArray(data.propositions)||data.propositions.length>12)
+      return reject("invalid_envelope","envelope_propositions");
+    if(data.outcome==="abstain"||data.propositions.length===0)
+      return inspectSemanticProposal(req,data);
+    const items:Record<string,unknown>[]=[];
+    for(const p of data.propositions as unknown[]) {
+      if(!obj(p))return reject("invalid_source_span","proposition_shape");
+      if(Object.keys(p).some(k=>!["quote","disposition","endorsement","duration","scope"].includes(k)))
+        return reject("invalid_source_span","proposition_fields");
+      if(typeof p.quote!=="string")return reject("invalid_source_span","span_quote_type");
+      const start=p.quote.length?anchor.text.indexOf(p.quote):-1;
+      if(start<0)return reject("invalid_source_span","quote_not_found");
+      if(anchor.text.indexOf(p.quote,start+1)>=0)return reject("invalid_source_span","quote_not_unique");
+      items.push({start,end:start+p.quote.length,quote:p.quote,disposition:p.disposition,
+        endorsement:p.endorsement,duration:p.duration,scope:p.scope});
+    }
+    return inspectSemanticProposal(req,{version:1,sourceHash:anchor.hash,outcome:"proposed",propositions:items});
+  }catch{
+    return reject("malformed_assessment","malformed_assessment");
+  }
 }
 
 /** Adapters may be Pi agents, LLMs or future Jev/Laya-style decision models. */
