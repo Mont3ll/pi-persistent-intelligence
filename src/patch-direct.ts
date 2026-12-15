@@ -306,7 +306,10 @@ export function applyPatchDirect(root: string, patch: MemoryPatch, options: Appl
   const status: MemoryPatch["status"] = applied_ops.length === 0 && skipped_ops.length > 0 ? "rejected_at_apply" : skipped_ops.length > 0 ? "partially_applied" : "applied";
   const appliedPatch: MemoryPatch = { ...executionPatch, status, applied_at: options.now, applied_ops, skipped_ops };
   const persistedPatch = redactPrivacyPatchForPersistence(appliedPatch, persistencePrivacyTargets, correlatedCandidateIds); writePatchFile(root, persistedPatch);
-  const appliedOps = executionPatch.ops.filter((op) => applied_ops.includes(op.op_id)); renderMemoryToDisk(root);
+  const appliedOps = executionPatch.ops.filter((op) => applied_ops.includes(op.op_id));
+  const privacyProjectionTargets = appliedOps.flatMap(op =>
+    op.op === "delete" && op.deletion_mode === "privacy_purge" && op.target_id ? [op.target_id] : []);
+  renderMemoryToDisk(root, undefined, privacyProjectionTargets);
   const findings = runPostMutationChecks({ root, patchId: patch.patch_id, ops: appliedOps, affectedRecordIds: affectedRecordIdsFromPatchOps(appliedOps), mode: postMutationModeFromOps(appliedOps), phase: "post_patch" });
   if (appliedOps.some(op => op.op === "delete" && op.deletion_mode === "privacy_purge") && findings.some(f => f.severity === "error")) throw new Error("Privacy purge post-mutation validation failed");
   return persistedPatch;

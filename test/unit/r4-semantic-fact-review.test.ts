@@ -12,12 +12,14 @@ import { materializeSemanticCaptureCandidates } from "../../src/semantic-capture
 import { listCandidates, replaceCandidates } from "../../src/inbox";
 import { readEvidenceRecords } from "../../src/evidence";
 import { readCanonicalGeneration } from "../../src/governance-generation";
-import { loadActiveRecords, loadAllRecords, slugifyProject, unsafeUpdateMemoryRecord } from "../../src/store";
-import { isTombstonedRecord, readDeletionTombstones } from "../../src/tombstones";
-import { renderMemoryMarkdown } from "../../src/render";
+import { loadActiveRecords, loadAllRecords, slugifyProject, unsafeUpdateMemoryRecord, unsafeAddMemoryRecord, redactMemoryRecordForPrivacyPurge, PATCH_APPLY_CONTEXT } from "../../src/store";
+import { isTombstonedRecord, readDeletionTombstones, appendDeletionTombstone, createDeletionTombstone } from "../../src/tombstones";
+import { renderMemoryMarkdown, renderMemoryToDisk } from "../../src/render";
 import { promoteSemanticTurnAutomatically } from "../../src/semantic-auto-promote";
 import { curateInbox } from "../../src/curator";
 import { applyPatch } from "../../src/patch";
+import { recoverGovernanceTransactions } from "../../src/governance-recovery";
+import { appendJsonl } from "../../src/jsonl";
 import { verifyCandidateTranscriptSource } from "../../src/transcript-proof";
 import { semanticAutoCurrentStateAllowsNewAdd } from "../../src/semantic-auto-current-state";
 import { extractHardRules } from "../../src/rules";
@@ -247,4 +249,115 @@ test("audit deletion then privacy escalation actually redacts typed fact and his
   const recall=await buildRetrievalContext(f.root,{cwd:f.project,prompt:"What pressure unit does the sensor report?",today:"2026-12-16",useQmd:false});
   expect(recall.markdown).not.toContain(fact);
  }finally{f.close();}
+});
+
+describe("target-scoped privacy projections and audit-deleted typed recovery",()=>{
+ for(const stage of ["staged","intent_written","canonical_published","generation_published","projections_derived","complete"] as const){
+  test("typed audit-to-purge projection recovery at "+stage,async()=>{
+   const f=setup();try{
+    f.run();const proposal=f.proposal(),op=proposal.ops[0]!;
+    const opts={now,selectedOpIds:[op.op_id],trustedTranscriptOptions:f.trustedTranscriptOptions};
+    expect(applyPatch(f.root,proposal,opts).applied_ops).toEqual([op.op_id]);
+    const record=loadActiveRecords(f.root)[0]!,paths=ensureMemoryDirs(f.root);
+    const unrelated:MemoryRecord={...record,id:"mem_unrelated_projection",scope:{type:"project",project:"unrelated-active"},
+      statement:"The unrelated library uses a different unit.",evidence:[],tags:[],memory_kind:"fact"};
+    unsafeAddMemoryRecord(f.root,unrelated);renderMemoryToDisk(f.root);
+    const target=join(paths.rendered.projects,slugifyProject(f.projectId)+".md");
+    const active=join(paths.rendered.projects,"unrelated-active.md");
+    const orphan=join(paths.rendered.projects,"unrelated-orphan.md");
+    const relatedOrphan=join(paths.rendered.projects,"related-old-view.md");
+    const userFile=join(paths.rendered.projects,"user-notes.md");
+    const unrelatedBytes=renderMemoryMarkdown([{...unrelated,id:"mem_other_historical",scope:{type:"project",project:"unrelated-orphan"}}],0);
+    writeFileSync(orphan,unrelatedBytes);writeFileSync(userFile,"User-owned fixture.");
+    // Preserve a stale generated view containing the actual target as well.
+    writeFileSync(relatedOrphan,readFileSync(target,"utf8"));
+    const deletion=(mode:"audit_preserving"|"privacy_purge"):MemoryPatch=>({
+     ...proposal,patch_id:proposal.patch_id+"_"+mode,generated_by:"manual",mode:"supervised",
+     ops:[{op_id:"remove",op:"delete",target_id:record.id,deletion_mode:mode,deletion_reason:"privacy_sensitive",risk:"high",default_selected:false}],
+     status:"proposed",applied_at:null,applied_ops:[],skipped_ops:[],
+    });
+    expect(applyPatch(f.root,deletion("audit_preserving"),{now,selectedOpIds:["remove"]}).applied_ops).toEqual(["remove"]);
+    const before=readDeletionTombstones(f.root)[0]!;
+    expect(readCanonicalGeneration(f.root)).toBe(2);
+    expect(loadAllRecords(f.root).find(r=>r.id===record.id)?.statement).toBe(fact);
+    expect(existsSync(target)).toBe(true);
+    expect(readFileSync(orphan,"utf8")).toBe(unrelatedBytes);
+    expect(existsSync(relatedOrphan)).toBe(true);
+    const later="2026-12-15T13:00:00.000Z",purge=deletion("privacy_purge");
+    expect(()=>applyPatch(f.root,purge,{now:later,selectedOpIds:["remove"],faultAfterStage:stage})).toThrow();
+    if(stage==="staged"){
+     expect(readCanonicalGeneration(f.root)).toBe(2);
+     expect(readDeletionTombstones(f.root)).toEqual([before]);
+     expect(loadAllRecords(f.root).find(r=>r.id===record.id)?.statement).toBe(fact);
+     expect(readEvidenceRecords(f.root)[0]?.redaction_status).toBe("none");
+     expect(existsSync(target)).toBe(true);expect(existsSync(relatedOrphan)).toBe(true);
+     expect(applyPatch(f.root,purge,{now:later,selectedOpIds:["remove"]}).applied_ops).toEqual(["remove"]);
+    }else{
+     const recovery=recoverGovernanceTransactions(f.root,later);
+     expect(recovery.blocked).toEqual([]);
+     expect(recovery.completed).toHaveLength(stage==="complete"?0:1);
+    }
+    expect(readCanonicalGeneration(f.root)).toBe(3);
+    expect(loadAllRecords(f.root).find(r=>r.id===record.id)).toMatchObject({status:"deleted",statement:"[deleted]"});
+    expect(readEvidenceRecords(f.root)[0]).toMatchObject({redaction_status:"deleted",source_summary:"[deleted]"});
+    expect(readDeletionTombstones(f.root)).toEqual([expect.objectContaining({
+      id:before.id,deleted_at:before.deleted_at,deletion_mode:"privacy_purge",privacy_purged_at:later,
+    })]);
+    expect(existsSync(target)).toBe(false);expect(existsSync(relatedOrphan)).toBe(false);
+    expect(readFileSync(orphan,"utf8")).toBe(unrelatedBytes);
+    expect(readFileSync(userFile,"utf8")).toBe("User-owned fixture.");
+    expect(readFileSync(active,"utf8")).toContain(unrelated.statement);
+    expect(loadActiveRecords(f.root).map(r=>r.id)).toEqual([unrelated.id]);
+    expect(JSON.stringify(applyPatch(f.root,proposal,opts))).not.toContain(fact);
+    expect(f.run().created).toBe(0);expect(f.run(f.legacy()).created).toBe(0);
+    const again=recoverGovernanceTransactions(f.root,later);
+    expect(again.blocked).toEqual([]);expect(again.completed).toEqual([]);
+    expect(readCanonicalGeneration(f.root)).toBe(3);
+    expect(readFileSync(orphan,"utf8")).toBe(unrelatedBytes);
+    const recall=await buildRetrievalContext(f.root,{cwd:f.project,prompt:"What pressure unit does the sensor report?",today:"2026-12-16",useQmd:false});
+    expect(recall.markdown).not.toContain(fact);
+   }finally{f.close();}
+  });
+ }
+ test("dedicated canonical redaction refuses missing context, absent or nonprivacy tombstone and missing target",()=>{
+  const f=setup();try{
+   f.run();const p=f.proposal(),op=p.ops[0]!;
+   expect(applyPatch(f.root,p,{now,selectedOpIds:[op.op_id],trustedTranscriptOptions:f.trustedTranscriptOptions}).applied_ops).toEqual([op.op_id]);
+   const record=loadActiveRecords(f.root)[0]!;
+   expect(()=>redactMemoryRecordForPrivacyPurge(f.root,record.id)).toThrow();
+   expect(redactMemoryRecordForPrivacyPurge(f.root,record.id,PATCH_APPLY_CONTEXT)).toBe(false);
+   expect(redactMemoryRecordForPrivacyPurge(f.root,"mem_missing",PATCH_APPLY_CONTEXT)).toBe(false);
+   // Synthetic missing-row negative, not a fabricated historical compatibility test.
+   appendDeletionTombstone(f.root,createDeletionTombstone({deleted_record_id:"mem_missing",deletion_mode:"privacy_purge",deletion_reason:"privacy_sensitive",now}));
+   expect(redactMemoryRecordForPrivacyPurge(f.root,"mem_missing",PATCH_APPLY_CONTEXT)).toBe(false);
+   expect(loadAllRecords(f.root)).toEqual([record]);
+   const audit:MemoryPatch={...p,patch_id:p.patch_id+"_audit",generated_by:"manual",mode:"supervised",
+    ops:[{op_id:"remove",op:"delete",target_id:record.id,deletion_mode:"audit_preserving",risk:"high",default_selected:false}],
+    status:"proposed",applied_at:null,applied_ops:[],skipped_ops:[]};
+   expect(applyPatch(f.root,audit,{now,selectedOpIds:["remove"]}).applied_ops).toEqual(["remove"]);
+   expect(redactMemoryRecordForPrivacyPurge(f.root,record.id,PATCH_APPLY_CONTEXT)).toBe(false);
+   expect(loadAllRecords(f.root)[0]?.statement).toBe(fact);expect(readCanonicalGeneration(f.root)).toBe(2);
+  }finally{f.close();}
+ });
+ for(const duplicate of ["canonical","tombstone"] as const){
+  test("ambiguous "+duplicate+" identity fails closed before durable purge",()=>{
+   const f=setup();try{
+    f.run();const p=f.proposal(),op=p.ops[0]!;
+    applyPatch(f.root,p,{now,selectedOpIds:[op.op_id],trustedTranscriptOptions:f.trustedTranscriptOptions});
+    const record=loadActiveRecords(f.root)[0]!;
+    const audit:MemoryPatch={...p,patch_id:p.patch_id+"_audit",generated_by:"manual",mode:"supervised",
+     ops:[{op_id:"remove",op:"delete",target_id:record.id,deletion_mode:"audit_preserving",risk:"high",default_selected:false}],
+     status:"proposed",applied_at:null,applied_ops:[],skipped_ops:[]};
+    expect(applyPatch(f.root,audit,{now,selectedOpIds:["remove"]}).applied_ops).toEqual(["remove"]);
+    const paths=ensureMemoryDirs(f.root);
+    if(duplicate==="canonical")appendJsonl(paths.memory.L2,loadAllRecords(f.root)[0]!);
+    else appendJsonl(paths.memory.tombstones,readDeletionTombstones(f.root)[0]!);
+    const before=loadAllRecords(f.root),tombs=readDeletionTombstones(f.root),evidence=readEvidenceRecords(f.root);
+    const purge:MemoryPatch={...audit,patch_id:p.patch_id+"_purge",ops:[{...audit.ops[0]!,deletion_mode:"privacy_purge"}]};
+    expect(()=>applyPatch(f.root,purge,{now,selectedOpIds:["remove"]})).toThrow();
+    expect(loadAllRecords(f.root)).toEqual(before);expect(readDeletionTombstones(f.root)).toEqual(tombs);
+    expect(readEvidenceRecords(f.root)).toEqual(evidence);expect(readCanonicalGeneration(f.root)).toBe(2);
+   }finally{f.close();}
+  });
+ }
 });

@@ -11,7 +11,7 @@ import type { MemoryPatch } from "./types";
 export { StaleCanonicalGenerationError } from "./governance-writer-lock";
 export type GovernanceTransactionStage = "validated" | "staged" | "intent_written" | "canonical_published" | "generation_published" | "projections_derived" | "complete";
 export interface PrivacyManifestSnapshotCommitment { original: string; working: string; }
-export interface GovernanceTransactionManifest { transaction_id: string; stage: GovernanceTransactionStage; expected_generation: number; next_generation: number; created_at: string; updated_at: string; result?: MemoryPatch; privacy_manifest_snapshot?: boolean; privacy_snapshot_commitment?: PrivacyManifestSnapshotCommitment; }
+export interface GovernanceTransactionManifest { transaction_id: string; stage: GovernanceTransactionStage; expected_generation: number; next_generation: number; created_at: string; updated_at: string; result?: MemoryPatch; privacy_manifest_snapshot?: boolean; privacy_snapshot_commitment?: PrivacyManifestSnapshotCommitment; privacy_projection_target_ids?: string[]; }
 export interface GovernanceTransactionOptions { transactionId: string; expectedGeneration?: number; now: string; faultAfterStage?: GovernanceTransactionStage; snapshotPrivacyManifests?: boolean; privacyPurgeOpIds?: readonly string[]; }
 export class GovernanceRecoveryBlockedError extends Error { constructor(message: string) { super(message); this.name = "GovernanceRecoveryBlockedError"; } }
 
@@ -341,7 +341,14 @@ export function completeInterruptedTransaction(root: string, manifest: Governanc
     publishTransactionWorkspace(root, manifest.transaction_id, manifest.privacy_snapshot_commitment); current = { ...current, stage: "canonical_published", updated_at: now }; writeTransactionManifest(root, current);
     writeCanonicalStateAtomic(root, { generation: manifest.next_generation, last_transaction_id: manifest.transaction_id, updated_at: now }); current = { ...current, stage: "generation_published", updated_at: now }; writeTransactionManifest(root, current);
   }
-  renderMemoryToDisk(root, manifest.next_generation); current = { ...current, stage: "projections_derived", updated_at: now }; writeTransactionManifest(root, current);
+  // New manifests bind cleanup to applied purge targets. Historical in-flight
+  // privacy manifests lack this optional field, but redacted receipts retain
+  // target IDs; renderer independently requires genuine redacted tombstones.
+  const projectionTargets = manifest.privacy_projection_target_ids
+    ?? (manifest.privacy_manifest_snapshot === true
+      ? manifest.result.ops.flatMap(op => manifest.result!.applied_ops.includes(op.op_id) && op.target_id ? [op.target_id] : [])
+      : []);
+  renderMemoryToDisk(root, manifest.next_generation, projectionTargets); current = { ...current, stage: "projections_derived", updated_at: now }; writeTransactionManifest(root, current);
   current = { ...current, stage: "complete", updated_at: now }; writeTransactionManifest(root, current); rmSync(transactionWorkspacePath(root, manifest.transaction_id), { recursive: true, force: true }); return manifest.result;
 }
 
@@ -367,11 +374,18 @@ export function runGovernanceTransaction(root: string, options: GovernanceTransa
       if (!canonicalChanged && !privacyApplied) { publishEntries(root, workspace, AUXILIARY_ENTRIES); rmSync(transactionDirectory(root, transactionId), { recursive: true, force: true }); return result; }
       writeImmutableAttemptReceipt(workspace, transactionId, result);
       const privacyCommitment = options.snapshotPrivacyManifests ? snapshotCommitment(workspace) : undefined;
-      manifest = { ...manifest, stage: "staged", updated_at: options.now, result }; maybeFault(options, "staged");
+      // The persisted privacy receipt redacts operation payloads, but keeps
+      // op_id/target_id. Intersect with the original selected purge op IDs
+      // and applied IDs, not all requested or all historically purged records.
+      const projectionTargets = [...new Set(result.ops.flatMap(op =>
+        options.privacyPurgeOpIds?.includes(op.op_id) && result.applied_ops.includes(op.op_id) && op.target_id
+          ? [op.target_id] : []))];
+      manifest = { ...manifest, stage: "staged", updated_at: options.now, result,
+        ...(options.snapshotPrivacyManifests ? { privacy_projection_target_ids: projectionTargets } : {}) }; maybeFault(options, "staged");
       manifest = { ...manifest, stage: "intent_written", updated_at: options.now, privacy_manifest_snapshot: options.snapshotPrivacyManifests === true, privacy_snapshot_commitment: privacyCommitment }; writeTransactionManifest(root, manifest); durableIntent = true; maybeFault(options, "intent_written");
       publishTransactionWorkspace(root, transactionId, privacyCommitment); manifest = { ...manifest, stage: "canonical_published", updated_at: options.now }; writeTransactionManifest(root, manifest); maybeFault(options, "canonical_published");
       writeCanonicalStateAtomic(root, { generation: next, last_transaction_id: transactionId, updated_at: options.now }); manifest = { ...manifest, stage: "generation_published", updated_at: options.now }; writeTransactionManifest(root, manifest); maybeFault(options, "generation_published");
-      renderMemoryToDisk(root, next); manifest = { ...manifest, stage: "projections_derived", updated_at: options.now }; writeTransactionManifest(root, manifest); maybeFault(options, "projections_derived");
+      renderMemoryToDisk(root, next, projectionTargets); manifest = { ...manifest, stage: "projections_derived", updated_at: options.now }; writeTransactionManifest(root, manifest); maybeFault(options, "projections_derived");
       manifest = { ...manifest, stage: "complete", updated_at: options.now, result }; writeTransactionManifest(root, manifest); rmSync(workspace, { recursive: true, force: true }); maybeFault(options, "complete"); return result;
     } catch (error) { if (!durableIntent) rmSync(transactionDirectory(root, transactionId), { recursive: true, force: true }); throw error; }
   } finally { lock.release(); }

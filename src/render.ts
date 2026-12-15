@@ -5,6 +5,8 @@ import { ensureMemoryDirs } from "./paths";
 import { loadAllRecords, slugifyProject } from "./store";
 import type { MemoryRecord } from "./types";
 import { hasSemanticFactRecordLineage } from "./semantic-source-binding";
+import { readDeletionTombstones } from "./tombstones";
+import { readJsonl } from "./jsonl";
 
 function renderRecord(record: MemoryRecord): string {
   const tags = record.tags.map((tag) => `#${tag}`).join(" ");
@@ -87,7 +89,17 @@ export function renderMemoryMarkdown(records: MemoryRecord[], generation?: numbe
   return sections.join("\n");
 }
 
-export function renderMemoryToDisk(root: string, generation = readCanonicalGeneration(root)): string {
+/**
+ * Ordinary projection refresh never garbage-collects orphan views. A governed
+ * purge may explicitly remove orphan generated projections correlated to its
+ * successfully redacted record IDs. The redacted canonical row remains in its
+ * original project JSONL file, allowing recovery to identify that projection
+ * without persisting the old project scope or sensitive statement in intent.
+ * Exact record-heading matches also cover generated stale views of the target.
+ * Never infer deletion authority from a generated header alone.
+ */
+export function renderMemoryToDisk(root: string, generation = readCanonicalGeneration(root),
+  privacyProjectionTargetIds: readonly string[] = []): string {
   const paths = ensureMemoryDirs(root);
   const records = loadAllRecords(root);
   const markdown = renderMemoryMarkdown(records, generation);
@@ -100,14 +112,34 @@ export function renderMemoryToDisk(root: string, generation = readCanonicalGener
     existing.push(record);
     byProject.set(record.scope.project, existing);
   }
-  // Project projections are generated files. Remove stale generated views
-  // when their last record leaves the project (e.g. privacy purge clears scope).
-  // Never remove unrelated files or follow symlinks in this directory.
-  const expected = new Set([...byProject.keys()].map(project => `${slugifyProject(project)}.md`));
-  for (const entry of readdirSync(paths.rendered.projects, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith(".md") || expected.has(entry.name)) continue;
-    const file = join(paths.rendered.projects, entry.name);
-    if (readFileSync(file, "utf8").startsWith("# Long-Term Memory\n\n> Generated from canonical JSONL. Do not edit directly.")) unlinkSync(file);
+  if (privacyProjectionTargetIds.length > 0) {
+    const tombstones = readDeletionTombstones(root);
+    const targets = new Set(privacyProjectionTargetIds.filter(id => {
+      const rows = records.filter(record => record.id === id);
+      const matching = tombstones.filter(tombstone => tombstone.deleted_record_id === id);
+      return rows.length === 1 && rows[0]!.status === "deleted" && rows[0]!.statement === "[deleted]"
+        && matching.length === 1 && matching[0]!.deletion_mode === "privacy_purge";
+    }));
+    if (targets.size > 0) {
+      const expected = new Set([...byProject.keys()].map(project => `${slugifyProject(project)}.md`));
+      const relatedProjectViews = new Set<string>();
+      for (const entry of readdirSync(paths.memory.projects, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+        const rows = readJsonl<MemoryRecord>(join(paths.memory.projects, entry.name));
+        if (rows.some(row => row && targets.has(row.id))) {
+          relatedProjectViews.add(entry.name.slice(0, -".jsonl".length) + ".md");
+        }
+      }
+      const targetHeadings = new Set([...targets].map(id => `### ${id}`));
+      for (const entry of readdirSync(paths.rendered.projects, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".md") || expected.has(entry.name)) continue;
+        const file = join(paths.rendered.projects, entry.name);
+        const content = readFileSync(file, "utf8");
+        if (!content.startsWith("# Long-Term Memory\n\n> Generated from canonical JSONL. Do not edit directly.")) continue;
+        if (relatedProjectViews.has(entry.name)
+          || content.split(/\r?\n/).some(line => targetHeadings.has(line))) unlinkSync(file);
+      }
+    }
   }
   for (const [project, projectRecords] of byProject) {
     writeFileSync(join(paths.rendered.projects, `${slugifyProject(project)}.md`), renderMemoryMarkdown(projectRecords, generation), "utf-8");
