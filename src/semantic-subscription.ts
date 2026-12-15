@@ -3,7 +3,7 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import * as zlib from "node:zlib";
-import { semanticRequest, isSemanticDiagnostic, type SemanticDiagnostic, type SemanticRequest } from "./semantic-assessment";
+import { semanticRequest, isSemanticDiagnostic, type SemanticDiagnostic, type SemanticRequest, type SemanticRequestFormat } from "./semantic-assessment";
 import { scanSecrets } from "./secret-scanner";
 export const SUBSCRIPTION_PROVIDER="openai-codex";
 export const SUBSCRIPTION_MODEL="gpt-6.1-terra";
@@ -15,16 +15,30 @@ const obj=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==="object"&&!Ar
 const exact=(v:Record<string,unknown>,keys:readonly string[])=>Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
 type OAuth=Record<string,unknown>&{type:"oauth";access:string;refresh:string;expires:number};
 type Operation={signal?:AbortSignal};
+/** Preserve the existing boolean API (false=offsets, true=quote v1).
+ * The new semantic instruction experiment has an explicit third mode.
+ * Never treat an arbitrary truthy value as an approved protocol. */
+export type SubscriptionPropositionMode = boolean | "quotes-v2";
+export function subscriptionPropositionFormat(mode:SubscriptionPropositionMode):SemanticRequestFormat {
+  if(mode===false)return "offsets";
+  if(mode===true)return "quotes";
+  if(mode==="quotes-v2")return "quotes-v2";
+  throw error();
+}
+export function subscriptionPropositionProtocol(mode:SubscriptionPropositionMode) {
+  const format=subscriptionPropositionFormat(mode);
+  return format==="offsets"?"propositions" as const:format==="quotes"?"propositions-quote-v1" as const:"propositions-quote-v2" as const;
+}
 /** Strict benchmark-only proposition envelope. The source and instructions
  * must be exactly those produced by the explicitly selected constructor. */
-export function parseSubscriptionPropositionRequest(raw:unknown,quoteOnly=false):SemanticRequest {
+export function parseSubscriptionPropositionRequest(raw:unknown,quoteOnly:SubscriptionPropositionMode=false):SemanticRequest {
   if(!obj(raw)||!exact(raw,["version","source","instructions"])||raw.version!==1||!obj(raw.source)
     ||!exact(raw.source,["role","sessionId","turnId","hash","text"])
     ||raw.source.role!=="user"||raw.source.sessionId!=="benchmark-session"
     ||typeof raw.source.turnId!=="string"||!/^case-(?:[1-9]|[1-9][0-9]|[1-4][0-9]{2}|500)$/.test(raw.source.turnId)
     ||typeof raw.source.text!=="string"||!raw.source.text.trim()||raw.source.text.length>32_000
     ||scanSecrets(raw.source.text).hasHighConfidenceSecret)throw error();
-  const req=semanticRequest({sessionId:raw.source.sessionId,turnId:raw.source.turnId,text:raw.source.text},quoteOnly?"quotes":"offsets");
+  const req=semanticRequest({sessionId:raw.source.sessionId,turnId:raw.source.turnId,text:raw.source.text},subscriptionPropositionFormat(quoteOnly));
   if(raw.source.hash!==req.source.hash||raw.instructions!==req.instructions)throw error();
   return req;
 }

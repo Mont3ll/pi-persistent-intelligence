@@ -58,6 +58,33 @@ describe("explicit quote-only wire protocol",()=>{
   expect(inspectQuoteSemanticProposal(request,envelope([hostile])).diagnostic).toBe("malformed_assessment");
   expect(accessed).toBe(false);
  });
+ test("semantic v2 clarifies retention meaning without granting authority or changing normalized schema",()=>{
+  const source={...original,text:"The workshop lasts two days. For today only, skip the check."};
+  const v2=semanticRequest(source,"quotes-v2");
+  const v1=semanticRequest(source,"quotes");
+  expect(v2.source).toEqual(v1.source);
+  expect(v2.instructions).not.toBe(v1.instructions);
+  for(const clause of [
+   "Read the entire turn",
+   "including declarative facts",
+   "Distinguish the duration of the knowledge",
+   "Duration and scope are independent",
+   "retaining punctuation, attribution and all local qualifiers",
+   "Keep a relevant unresolved proposition",
+   "never give unadopted or quoted guidance direct_user endorsement",
+  ])expect(v2.instructions).toContain(clause);
+  const fact={...standing,quote:"The workshop lasts two days."};
+  const bounded={...temporary,quote:"For today only, skip the check."};
+  const raw=envelope([fact,bounded],v2);
+  const a=inspectQuoteSemanticProposal(v2,raw),b=inspectQuoteSemanticProposal(v1,raw);
+  expect(a).toEqual(b);expect(a.diagnostic).toBe("accepted");expect(a.review.canApply).toBe(false);
+  // An incorrect model label is not silently corrected by this contract.
+  const incorrect=inspectQuoteSemanticProposal(v2,envelope([{...fact,duration:"bounded"}],v2));
+  if(incorrect.review.status!=="proposal_only")throw Error("expected_advisory_proposal");
+  expect(incorrect.review.result.propositions[0]!.duration).toBe("bounded");
+  expect(inspectQuoteSemanticProposal(v2,envelope([{...fact,kind:"fact"}],v2)).diagnostic).toBe("proposition_fields");
+  expect(inspectQuoteSemanticProposal(v2,envelope([{...fact,quote:"The workshop lasts three days."}],v2)).diagnostic).toBe("quote_not_found");
+ });
  test("qualification does not imply complete context or promotion authority",()=>{
   const mixed=semanticRequest({...original,text:"Do not adopt this suggestion: Use UTC."},"quotes");
   const result=inspectQuoteSemanticProposal(mixed,envelope([standing],mixed));

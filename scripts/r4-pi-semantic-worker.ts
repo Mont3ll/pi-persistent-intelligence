@@ -22,7 +22,7 @@ import { inspectSemanticProposal, inspectQuoteSemanticProposal, type SemanticDia
 import { assertSuccessfulSemanticCompletion } from "../src/semantic-completion";
 import { parseCanonicalWorkerRequest, sanitizeCanonicalResponse } from "../src/semantic-canonical-wire";
 import { CANONICAL_CONTEXT_MAX_BYTES } from "../src/semantic-canonical-context";
-import { SUBSCRIPTION_PROVIDER,SUBSCRIPTION_MODEL,subscriptionCredentials,assertSubscriptionModel,installSubscriptionFetchGuard,subscriptionTelemetry,parseSubscriptionPropositionRequest } from "../src/semantic-subscription";
+import { SUBSCRIPTION_PROVIDER,SUBSCRIPTION_MODEL,subscriptionCredentials,assertSubscriptionModel,installSubscriptionFetchGuard,subscriptionTelemetry,parseSubscriptionPropositionRequest, type SubscriptionPropositionMode } from "../src/semantic-subscription";
 
 const MAX_REQUEST_BYTES = 36_000;
 const MAX_MODEL_OUTPUT = 64 * 1024;
@@ -51,7 +51,8 @@ async function run(): Promise<void> {
   const subscription=args[0]==="--subscription";
   const mode=subscription?args.slice(1):args;
   const canonical=mode.length===1 && mode[0]==="--canonical";
-  const quoteOnly=subscription&&mode.length===1&&mode[0]==="--quote";
+  const quoteOnly:SubscriptionPropositionMode=subscription&&mode.length===1&&mode[0]==="--quote-v2"
+    ?"quotes-v2":subscription&&mode.length===1&&mode[0]==="--quote";
   if (mode.length && !canonical && !quoteOnly) throw new Error("invalid_worker_mode");
   const provider = process.env.PI_R4_PI_PROVIDER?.trim();
   const modelId = process.env.PI_R4_PI_MODEL?.trim();
