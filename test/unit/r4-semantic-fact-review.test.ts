@@ -10,7 +10,7 @@ import { planSemanticCapture } from "../../src/semantic-capture-plan";
 import { planSemanticFactReview } from "../../src/semantic-fact-review";
 import { materializeSemanticCaptureCandidates } from "../../src/semantic-capture-materialize";
 import { listCandidates, replaceCandidates } from "../../src/inbox";
-import { readEvidenceRecords } from "../../src/evidence";
+import { appendEvidenceRecord, findEvidenceById, readEvidenceRecords } from "../../src/evidence";
 import { readCanonicalGeneration } from "../../src/governance-generation";
 import { loadActiveRecords, loadAllRecords, slugifyProject, unsafeUpdateMemoryRecord, unsafeAddMemoryRecord, redactMemoryRecordForPrivacyPurge, PATCH_APPLY_CONTEXT } from "../../src/store";
 import { isTombstonedRecord, readDeletionTombstones, appendDeletionTombstone, createDeletionTombstone } from "../../src/tombstones";
@@ -19,6 +19,7 @@ import { promoteSemanticTurnAutomatically } from "../../src/semantic-auto-promot
 import { curateInbox } from "../../src/curator";
 import { applyPatch } from "../../src/patch";
 import { recoverGovernanceTransactions } from "../../src/governance-recovery";
+import { listTransactionIds, readTransactionManifest, writeTransactionManifest } from "../../src/governance-transaction";
 import { appendJsonl } from "../../src/jsonl";
 import { verifyCandidateTranscriptSource } from "../../src/transcript-proof";
 import { semanticAutoCurrentStateAllowsNewAdd } from "../../src/semantic-auto-current-state";
@@ -26,7 +27,7 @@ import { extractHardRules } from "../../src/rules";
 import { hasDirectiveAuthority, hasValidPolicyRatification } from "../../src/policy-authority";
 import { isAutoApplyEligibleCandidate } from "../../src/trust";
 import { buildRetrievalContext } from "../../src/retriever";
-import type { MemoryPatch, MemoryRecord } from "../../src/types";
+import { isMemoryRecord, type MemoryPatch, type MemoryRecord } from "../../src/types";
 
 const now="2026-12-15T12:00:00.000Z";
 const fact="The sensor reports in pascals.";
@@ -251,6 +252,31 @@ test("audit deletion then privacy escalation actually redacts typed fact and his
  }finally{f.close();}
 });
 
+/** Seed a valid, separately evidenced projection control without another
+ * governed transaction, so the target's add/audit/purge generations stay 1/2/3.
+ * This is fixture setup, not a claim of source-proven supervised retention of
+ * the unrelated record. Never copy the target's fact evidence or identity.
+ */
+function addProjectionControl(root: string, id: string, project: string, statement: string): MemoryRecord {
+ const evidenceId = "ev_"+id;
+ const record:MemoryRecord={
+  id,layer:"L2",scope:{type:"project",project},tags:[],statement,
+  evidence:[{type:"manual",ref:evidenceId,note:"Independent synthetic projection fixture."}],
+  confidence:0.8,stability:"semi-stable",created_at:now.slice(0,10),updated_at:now.slice(0,10),
+  review:{cadence_days:30,next_review:"2027-01-14",change_condition:"If the fixture changes."},
+  status:"active",supersedes:[],superseded_by:[],vault_ref:null,memory_kind:"fact",
+ };
+ expect(isMemoryRecord(record)).toBe(true);
+ appendEvidenceRecord(root,{
+  id:evidenceId,resource_id:"user:projection-fixture",profile_id:"project:projection-fixture",
+  created_at:now,source_kind:"file",source_ref:"synthetic-projection-fixture/"+id,
+  source_summary:statement,source_excerpt:statement,trust_class:"agent_inference",polarity:"supports",
+  related_memory_ids:[id],scope_level:"project",scope_ref:project,
+ });
+ unsafeAddMemoryRecord(root,record);
+ return record;
+}
+
 describe("target-scoped privacy projections and audit-deleted typed recovery",()=>{
  for(const stage of ["staged","intent_written","canonical_published","generation_published","projections_derived","complete"] as const){
   test("typed audit-to-purge projection recovery at "+stage,async()=>{
@@ -259,9 +285,11 @@ describe("target-scoped privacy projections and audit-deleted typed recovery",()
     const opts={now,selectedOpIds:[op.op_id],trustedTranscriptOptions:f.trustedTranscriptOptions};
     expect(applyPatch(f.root,proposal,opts).applied_ops).toEqual([op.op_id]);
     const record=loadActiveRecords(f.root)[0]!,paths=ensureMemoryDirs(f.root);
-    const unrelated:MemoryRecord={...record,id:"mem_unrelated_projection",scope:{type:"project",project:"unrelated-active"},
-      statement:"The unrelated library uses a different unit.",evidence:[],tags:[],memory_kind:"fact"};
-    unsafeAddMemoryRecord(f.root,unrelated);renderMemoryToDisk(f.root);
+    const unrelated=addProjectionControl(f.root,"mem_unrelated_projection","unrelated-active",
+      "The unrelated library uses a different unit.");
+    const unrelatedEvidence=findEvidenceById(f.root,unrelated.evidence[0]!.ref);
+    expect(unrelatedEvidence?.related_memory_ids).toEqual([unrelated.id]);
+    renderMemoryToDisk(f.root);
     const target=join(paths.rendered.projects,slugifyProject(f.projectId)+".md");
     const active=join(paths.rendered.projects,"unrelated-active.md");
     const orphan=join(paths.rendered.projects,"unrelated-orphan.md");
@@ -293,6 +321,9 @@ describe("target-scoped privacy projections and audit-deleted typed recovery",()
      expect(existsSync(target)).toBe(true);expect(existsSync(relatedOrphan)).toBe(true);
      expect(applyPatch(f.root,purge,{now:later,selectedOpIds:["remove"]}).applied_ops).toEqual(["remove"]);
     }else{
+     const intent=listTransactionIds(f.root).map(id=>readTransactionManifest(f.root,id))
+       .find(m=>m?.result?.patch_id===purge.patch_id);
+     expect(intent?.privacy_projection_target_ids).toEqual([record.id]);
      const recovery=recoverGovernanceTransactions(f.root,later);
      expect(recovery.blocked).toEqual([]);
      expect(recovery.completed).toHaveLength(stage==="complete"?0:1);
@@ -307,7 +338,8 @@ describe("target-scoped privacy projections and audit-deleted typed recovery",()
     expect(readFileSync(orphan,"utf8")).toBe(unrelatedBytes);
     expect(readFileSync(userFile,"utf8")).toBe("User-owned fixture.");
     expect(readFileSync(active,"utf8")).toContain(unrelated.statement);
-    expect(loadActiveRecords(f.root).map(r=>r.id)).toEqual([unrelated.id]);
+    expect(loadActiveRecords(f.root)).toEqual([unrelated]);
+    expect(findEvidenceById(f.root,unrelated.evidence[0]!.ref)).toEqual(unrelatedEvidence);
     expect(JSON.stringify(applyPatch(f.root,proposal,opts))).not.toContain(fact);
     expect(f.run().created).toBe(0);expect(f.run(f.legacy()).created).toBe(0);
     const again=recoverGovernanceTransactions(f.root,later);
@@ -361,3 +393,75 @@ describe("target-scoped privacy projections and audit-deleted typed recovery",()
   });
  }
 });
+
+// Exercise a target-scoped recovery when a project still contains other
+// knowledge, and when the request includes failed and unselected operations.
+// The second variant simulates the optional field being absent in an older
+// in-flight manifest; it is not a genuine predecessor-generated transaction.
+for(const legacyIntent of [false,true]){
+ test("mixed purge selection preserves surviving project and unrelated orphan; legacy intent="+legacyIntent,()=>{
+  const f=setup();try{
+   f.run();const proposal=f.proposal(),op=proposal.ops[0]!;
+   expect(applyPatch(f.root,proposal,{now,selectedOpIds:[op.op_id],trustedTranscriptOptions:f.trustedTranscriptOptions}).applied_ops).toEqual([op.op_id]);
+   const targetRecord=loadActiveRecords(f.root)[0]!,paths=ensureMemoryDirs(f.root);
+   const surviving=addProjectionControl(f.root,"mem_surviving_projection",f.projectId,"The instrument records samples every minute.");
+   const survivingEvidence=findEvidenceById(f.root,surviving.evidence[0]!.ref);
+   const previous=addProjectionControl(f.root,"mem_previously_purged_projection","previous-project","Independent historical fixture.");
+   const deletion=(id:string):MemoryPatch=>({
+    ...proposal,patch_id:proposal.patch_id+"_"+id,generated_by:"manual",mode:"supervised",
+    ops:[{op_id:"remove",op:"delete",target_id:id,deletion_mode:"privacy_purge",deletion_reason:"privacy_sensitive",risk:"high",default_selected:false}],
+    status:"proposed",applied_at:null,applied_ops:[],skipped_ops:[],
+   });
+   expect(applyPatch(f.root,deletion(previous.id),{now,selectedOpIds:["remove"]}).applied_ops).toEqual(["remove"]);
+   const previousOrphan=join(paths.rendered.projects,"previous-orphan.md");
+   // Deliberate generated fixture of a different, already purged ID. No real
+   // sensitive content; this is the unrelated stale-view preservation control.
+   const previousBytes=renderMemoryMarkdown([{...previous,statement:"Unrelated synthetic projection marker."}],0);
+   writeFileSync(previousOrphan,previousBytes);
+   const targetProject=join(paths.rendered.projects,slugifyProject(f.projectId)+".md");
+   const targetOrphan=join(paths.rendered.projects,"selected-target-orphan.md");
+   writeFileSync(targetOrphan,renderMemoryMarkdown([targetRecord],0));
+   const missingId="mem_missing_projection";
+   const missingOrphan=join(paths.rendered.projects,"missing-target-orphan.md");
+   const missingBytes=renderMemoryMarkdown([{...surviving,id:missingId,statement:"Missing target synthetic marker."}],0);
+   writeFileSync(missingOrphan,missingBytes);
+   renderMemoryToDisk(f.root);
+   expect(readFileSync(previousOrphan,"utf8")).toBe(previousBytes);
+   expect(readFileSync(missingOrphan,"utf8")).toBe(missingBytes);
+   expect(existsSync(targetOrphan)).toBe(true);
+   const purge=deletion(targetRecord.id);
+   purge.ops.push(
+    {...purge.ops[0]!,op_id:"unselected",target_id:previous.id},
+    {...purge.ops[0]!,op_id:"missing",target_id:missingId},
+   );
+   const generation=readCanonicalGeneration(f.root),later="2026-12-15T13:00:00.000Z";
+   expect(()=>applyPatch(f.root,purge,{now:later,selectedOpIds:["remove","missing"],faultAfterStage:"intent_written"})).toThrow();
+   expect(readCanonicalGeneration(f.root)).toBe(generation);
+   const intent=listTransactionIds(f.root).map(id=>readTransactionManifest(f.root,id))
+     .find(m=>m?.result?.patch_id===purge.patch_id);
+   if(!intent)throw new Error("Expected durable synthetic purge intent");
+   expect(intent.stage).toBe("intent_written");
+   expect(intent.result?.applied_ops).toEqual(["remove"]);
+   expect(intent.result?.skipped_ops).toContainEqual(expect.objectContaining({op_id:"unselected",reason:"not_selected"}));
+   expect(intent.result?.skipped_ops).toContainEqual(expect.objectContaining({op_id:"missing",reason:"missing_target"}));
+   expect(intent.privacy_projection_target_ids).toEqual([targetRecord.id]);
+   if(legacyIntent){
+    const {privacy_projection_target_ids: _omitted,...oldShape}=intent;
+    writeTransactionManifest(f.root,oldShape);
+   }
+   const recovery=recoverGovernanceTransactions(f.root,later);
+   expect(recovery.blocked).toEqual([]);expect(recovery.completed).toEqual([intent.transaction_id]);
+   expect(readCanonicalGeneration(f.root)).toBe(generation+1);
+   expect(existsSync(targetProject)).toBe(true);
+   expect(readFileSync(targetProject,"utf8")).toContain(surviving.statement);
+   expect(readFileSync(targetProject,"utf8")).not.toContain(fact);
+   expect(existsSync(targetOrphan)).toBe(false);
+   expect(readFileSync(previousOrphan,"utf8")).toBe(previousBytes);
+   expect(readFileSync(missingOrphan,"utf8")).toBe(missingBytes);
+   expect(loadActiveRecords(f.root)).toEqual([surviving]);
+   expect(findEvidenceById(f.root,surviving.evidence[0]!.ref)).toEqual(survivingEvidence);
+   expect(recoverGovernanceTransactions(f.root,later).completed).toEqual([]);
+   expect(readCanonicalGeneration(f.root)).toBe(generation+1);
+  }finally{f.close();}
+ });
+}
