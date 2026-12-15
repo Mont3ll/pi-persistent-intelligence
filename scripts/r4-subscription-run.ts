@@ -8,7 +8,7 @@ import { describeCanonicalBenchmarkRun,describeSubscriptionPropositionRun,prepar
   type BenchmarkRunContext } from "../src/semantic-benchmark-run";
 import type { CanonicalContextRequest } from "../src/semantic-canonical-context";
 import type { SemanticRequest } from "../src/semantic-assessment";
-import { subscriptionCredentials } from "../src/semantic-subscription";
+import { subscriptionCredentials, type SubscriptionPropositionMode } from "../src/semantic-subscription";
 function read(path:string,limit:number) {
   const stat=statSync(path);if(!stat.isFile()||stat.size>limit)throw Error("invalid_input");
   const bytes=readFileSync(path);if(bytes.length>limit)throw Error("invalid_input");
@@ -16,8 +16,9 @@ function read(path:string,limit:number) {
 }
 try {
   const [action,protocol,first,second,approval]=process.argv.slice(2);
-  if(protocol!=="propositions"&&protocol!=="canonical-relations-v1"&&protocol!=="propositions-quote-v1")throw Error("invalid_protocol");
-  const canonical=protocol==="canonical-relations-v1",quoteOnly=protocol==="propositions-quote-v1";
+  if(protocol!=="propositions"&&protocol!=="canonical-relations-v1"&&protocol!=="propositions-quote-v1"&&protocol!=="propositions-quote-v2")throw Error("invalid_protocol");
+  const canonical=protocol==="canonical-relations-v1";
+  const quoteOnly:SubscriptionPropositionMode=protocol==="propositions-quote-v2"?"quotes-v2":protocol==="propositions-quote-v1";
   if(!first||!second)throw Error("invalid_arguments");
   if(action==="describe") {
     if(process.argv.length!==6||(second!=="development"&&second!=="holdout"))throw Error("invalid_arguments");
@@ -38,7 +39,7 @@ try {
         subscriptionCredentials(manifest.authFile);
         const home=join(directory,"home"),tmp=join(directory,"tmp");
         mkdirSync(home,{mode:0o700});mkdirSync(tmp,{mode:0o700});
-        return commandJsonAdapter<R>(process.execPath,[worker,"--subscription",...(canonical?["--canonical"]:quoteOnly?["--quote"]:[])],60_000,
+        return commandJsonAdapter<R>(process.execPath,[worker,"--subscription",...(canonical?["--canonical"]:quoteOnly==="quotes-v2"?["--quote-v2"]:quoteOnly?["--quote"]:[])],60_000,
           {PATH:"/usr/bin:/bin",HOME:home,TMPDIR:tmp,PI_R4_PI_PROVIDER:manifest.provider,
            PI_R4_PI_MODEL:manifest.model,PI_R4_SUBSCRIPTION_AUTH_FILE:manifest.authFile},directory);
       };

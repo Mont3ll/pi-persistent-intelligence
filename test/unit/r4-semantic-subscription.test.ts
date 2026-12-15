@@ -71,6 +71,45 @@ describe("subscription-only assessment boundary",()=>{
    expect(JSON.parse(readFileSync(join(f.ledger,sha(raw),"predictions.jsonl"),"utf8")).response.propositions).toEqual([prop]);
   }finally{f.close();}
  });
+ test("semantic quote v2 binds new instructions without changing v1 or offset approvals",async()=>{
+  const f=fixture();try{
+   const modes=[false,true,"quotes-v2"] as const;
+   const original={sessionId:"benchmark-session",turnId:"case-1",text};
+   const requests=[semanticRequest(original),semanticRequest(original,"quotes"),semanticRequest(original,"quotes-v2")];
+   const descriptions=modes.map(mode=>describeSubscriptionPropositionRun(gold,"development",mode));
+   expect(descriptions.map(d=>d.protocol)).toEqual(["propositions","propositions-quote-v1","propositions-quote-v2"]);
+   expect(new Set(descriptions.map(d=>d.requestSetSha256)).size).toBe(3);
+   const manifests=descriptions.map(d=>JSON.stringify({...f.manifest,protocol:d.protocol,requestSetSha256:d.requestSetSha256}));
+   for(let i=0;i<modes.length;i++){
+    for(let j=0;j<modes.length;j++){
+     if(i===j){
+      expect(parseSubscriptionPropositionRequest(requests[i],modes[j])).toEqual(requests[i]!);
+      expect(prepareSubscriptionPropositionRun(manifests[i]!,gold,modes[j]).fingerprint).toBe(sha(manifests[i]!));
+     }else{
+      expect(()=>parseSubscriptionPropositionRequest(requests[i],modes[j])).toThrow();
+      expect(()=>prepareSubscriptionPropositionRun(manifests[i]!,gold,modes[j])).toThrow();
+     }
+    }
+   }
+   const raw=manifests[2]!;
+   expect(()=>prepareSemanticBenchmarkRun(raw,gold)).toThrow();
+   expect(()=>prepareSubscriptionPropositionRun(JSON.stringify({...JSON.parse(raw),requestSetSha256:descriptions[1]!.requestSetSha256}),gold,"quotes-v2")).toThrow();
+   expect(readdirSync(f.root)).toEqual(["auth.json"]);
+   const {mkdirSync}=await import("node:fs");mkdirSync(f.ledger,{mode:0o700});
+   let calls=0;
+   const out=await runApprovedSubscriptionPropositionRun({manifestRaw:raw,goldRaw:gold,approvedFingerprint:sha(raw),
+    createAdapter:()=>({assess:async request=>{
+     calls++;
+     expect(request).toEqual(requests[2]!);
+     const {start,end,...quote}=prop;
+     const inspected=inspectQuoteSemanticProposal(request,{version:1,sourceHash:request.source.hash,outcome:"proposed",propositions:[quote]});
+     if(inspected.review.status!=="proposal_only")throw Error("fixture_rejected");
+     return {response:inspected.review.result,diagnostic:inspected.diagnostic,telemetry:subscriptionTelemetry(message)};
+    }})},"quotes-v2");
+   expect(calls).toBe(1);expect(out.complete).toBe(true);expect(out.scoring.counts.correctUseful).toBe(1);
+   expect(JSON.parse(readFileSync(join(f.ledger,sha(raw),"predictions.jsonl"),"utf8")).response.propositions).toEqual([prop]);
+  }finally{f.close();}
+ });
  test("read-only provider-scoped OAuth storage refuses expiry, API keys, and write callbacks",async()=>{
   const f=fixture();try{
    const original=readFileSync(f.auth,"utf8"),store=subscriptionCredentials(f.auth);
