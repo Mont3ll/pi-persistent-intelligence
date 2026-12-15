@@ -1,4 +1,5 @@
 import type { GovernanceMode, MemoryRecord } from "./types";
+import { hasSemanticFactRecordLineage } from "./semantic-source-binding";
 
 export type AuthorityPlane = "evidence" | "belief" | "policy";
 export type PolicyRatificationMethod = "direct_user_instruction" | "user_correction" | "explicit_config" | "manual_review";
@@ -44,6 +45,7 @@ export function hasValidPolicyRatification(record: MemoryRecord): boolean {
 }
 
 export function hasDirectiveAuthority(record: MemoryRecord, mode: GovernanceMode): boolean {
+  if (hasSemanticFactRecordLineage(record)) return false;
   if (mode === "compatibility") return true;
   return hasValidPolicyRatification(record);
 }

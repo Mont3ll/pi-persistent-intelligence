@@ -5,6 +5,7 @@ export type EvidenceType = "artifact" | "conversation" | "commit" | "source" | "
 export type MemoryKind = "fact" | "event" | "instruction" | "task";
 
 export type EvidenceTrustClass =
+  | "direct_user_assertion"
   | "direct_user_instruction"
   | "user_correction"
   | "repeated_user_preference"

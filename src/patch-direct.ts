@@ -12,7 +12,7 @@ import { isAutoApplyEligibleCandidate } from "./trust";
 import { hasSemanticReviewLineage } from "./semantic-lineage";
 import { permitsSemanticAutoOperation, type SemanticAutoPermit } from "./semantic-auto-permit";
 import { semanticAutoCurrentStateAllowsNewAdd } from "./semantic-auto-current-state";
-import { semanticProposalSourceBindingMatches } from "./semantic-source-binding";
+import { semanticProposalSourceBindingMatches, hasSemanticFactRecordLineage, isSemanticFactEvidenceId } from "./semantic-source-binding";
 import { renderMemoryToDisk } from "./render";
 import { ensureMemoryDirs } from "./paths";
 import { writeVaultPromotionReport } from "./vaultPromotion";
@@ -42,6 +42,30 @@ function applyDecision(root: string, op: PatchOp, generatedBy: MemoryPatch["gene
   if (op.op === "add" && !op.record) return reject("malformed_operation", `Add operation ${op.op_id} is missing its record.`);
   if (op.op === "supersede" && (!op.target_id || !op.to_record)) return reject("malformed_operation", `Supersede operation ${op.op_id} is missing its target or replacement record.`);
   if (op.op === "reject_candidate" && !op.candidate_id) return reject("malformed_operation", `Reject-candidate operation ${op.op_id} is missing its candidate.`);
+  const incoming = op.record ?? op.to_record;
+  if (incoming && (hasSemanticFactRecordLineage(incoming)
+    || op.supportingEvidence?.some(ev => isSemanticFactEvidenceId(ev.id)))) {
+    if (op.op !== "add" || mode === "auto" || !explicitlySelected || generatedBy !== "curator"
+      || !op.candidate_id || !listCandidates(root).some(c => c.id === op.candidate_id
+        && c.status === "new" && c.evidence_refs.some(isSemanticFactEvidenceId))) {
+      return reject("capture_policy_hold", "Semantic fact requires a source-bound explicitly selected curator add.");
+    }
+    if (records.some(rec => rec.status === "active" && rec.scope.type === incoming.scope.type
+      && rec.scope.project === incoming.scope.project && rec.profile_id === incoming.profile_id
+      && rec.resource_id === incoming.resource_id && rec.statement === incoming.statement)) {
+      return reject("capture_policy_hold", "Exact statement already retained in this scope; review existing record.");
+    }
+  }
+  const existingFact = op.target_id ? byId.get(op.target_id) : undefined;
+  if (existingFact && hasSemanticFactRecordLineage(existingFact)
+    && (op.op === "update" || op.op === "update_stability" || op.op === "flag_for_review" || op.op === "decay")) {
+    const protectedFields = ["id","layer","scope","statement","evidence","tags","memory_kind","ruleType",
+      "authority_plane","policy_ratification","normalized_key","resource_id","profile_id","thread_id"] as const;
+    if (protectedFields.some(key => Object.hasOwn(op.updates ?? {}, key)
+      && JSON.stringify(op.updates?.[key]) !== JSON.stringify(existingFact[key]))) {
+      return reject("capture_policy_hold", "Semantic fact identity and non-directive provenance are immutable under field updates.");
+    }
+  }
   if (op.candidate_id && (op.op === "add" || op.op === "supersede")) {
     const matching = listCandidates(root).filter((item) => item.id === op.candidate_id);
     const candidate = matching.find((item) => item.status === "new");

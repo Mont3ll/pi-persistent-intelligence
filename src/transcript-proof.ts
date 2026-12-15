@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { deriveSemanticSourceIdentity, semanticEvidenceNote } from "./semantic-source-binding";
+import { deriveSemanticSourceIdentity, semanticEvidenceNote, isSemanticFactEvidenceId } from "./semantic-source-binding";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
@@ -219,7 +219,9 @@ function validSource(candidate: CaptureCandidate, evidence: EvidenceRecord): boo
     && candidate.evidence_ids[0] === evidence.id
     && candidate.source.ref === expectedRef
     && (candidate.source.type === "direct_user_instruction"
-      || candidate.source.type === "user_correction")
+      || candidate.source.type === "user_correction"
+      || (source.version === 2 && isSemanticFactEvidenceId(evidence.id)
+        && candidate.source.type === "direct_user_assertion"))
     && evidence.source_kind === "conversation"
     && evidence.notes === (source.version === 2 ? semanticEvidenceNote(evidence.id) : "capture_evidence_v1")
     && evidence.source_ref === expectedRef

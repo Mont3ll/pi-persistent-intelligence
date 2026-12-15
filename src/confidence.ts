@@ -22,6 +22,7 @@ export interface CandidateConfidenceResult {
 }
 
 const TRUST_BASE: Record<EvidenceTrustClass, number> = {
+  direct_user_assertion: 0.8,
   direct_user_instruction: 0.9,
   user_correction: 0.9,
   repeated_user_preference: 0.86,

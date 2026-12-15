@@ -10,6 +10,7 @@ export interface CandidateTrustMetadata {
 }
 
 const TRUST_WEIGHTS: Record<EvidenceTrustClass, number> = {
+  direct_user_assertion: 0.8,
   direct_user_instruction: 1.0,
   user_correction: 1.0,
   repeated_user_preference: 0.9,
@@ -91,6 +92,7 @@ export function hasTrustMetadata(candidate: CaptureCandidate): boolean {
 }
 
 export function isAutoApplyEligibleCandidate(candidate: CaptureCandidate, mode: GovernanceMode = "compatibility"): boolean {
+  if (candidate.primary_trust_class === "direct_user_assertion" || candidate.source.type === "direct_user_assertion") return false;
   if (mode === "strict") {
     if (!hasTrustMetadata(candidate)) return false;
     if (!candidate.verification_status || candidate.verification_status === "legacy_unverified") return false;

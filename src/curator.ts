@@ -14,11 +14,12 @@ import { attachVerification } from "./verifier";
 import { createInquiryFromCandidate } from "./inquiries";
 import { readEvidenceRecords } from "./evidence";
 import { hasSemanticReviewLineage } from "./semantic-lineage";
+import { isSemanticFactEvidenceId } from "./semantic-source-binding";
 import { resolveEvidenceReference } from "./evidence-resolution";
 import { getDerivedRecordMemoryKeyV2, isStructuralMemoryKey } from "./memory-key";
 import type { CaptureCandidate, CaptureScopeTarget, EvidenceRecord, MemoryPatch, MemoryRecord, MemoryScope, PatchOp } from "./types";
 
-const STRUCTURED_EVIDENCE_REQUIRED_SOURCE_TYPES = new Set(["conversation", "direct_user_instruction", "user_preference", "user_correction", "historical_session_audit", "session_capture"]);
+const STRUCTURED_EVIDENCE_REQUIRED_SOURCE_TYPES = new Set(["conversation", "direct_user_assertion", "direct_user_instruction", "user_preference", "user_correction", "historical_session_audit", "session_capture"]);
 
 interface CurateOptions {
   now: string;
@@ -203,6 +204,7 @@ function candidateToRecord(candidate: CaptureCandidate, now: string, target?: Ca
     vault_ref: null,
     ruleType: candidate.ruleType,
     memory_kind: candidate.memory_kind,
+    ...(candidate.evidence_refs.some(isSemanticFactEvidenceId) ? {authority_plane: "belief" as const} : {}),
     applies_when: candidate.proposed_applies_when,
     does_not_apply_when: candidate.proposed_does_not_apply_when,
     known_exceptions: candidate.proposed_known_exceptions,
@@ -303,7 +305,9 @@ function buildPatch(root: string, options: CurateOptions, llmContradictions = ne
     const llm = llmContradictions.get(candidate.id);
     const explicitTarget = explicitSupersedes(candidate);
     const heuristicTarget = heuristicSupersedes(candidate, activeRecords);
-    const targetId = explicitTarget ?? heuristicTarget ?? llm?.target_id ?? null;
+    // Factual source review is add-only, not heuristic policy supersession.
+    const targetId = candidate.evidence_refs.some(isSemanticFactEvidenceId)
+      ? null : explicitTarget ?? heuristicTarget ?? llm?.target_id ?? null;
     const scopeTargets = candidate.scope_targets?.filter((target) => target.type !== "session") ?? [];
     const requestedTargets = scopeTargets.length > 0 ? scopeTargets : [undefined];
     const materializationTargets = requestedTargets.filter((scopeTarget) => !activeIds.has(candidateToRecord(candidate, options.now, scopeTarget).id));

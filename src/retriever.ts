@@ -81,7 +81,8 @@ function stalenessTag(record: MemoryRecord): string {
 
 function renderRecordBrief(record: MemoryRecord): string {
   const stale = stalenessTag(record);
-  const ruleTag = record.ruleType ? ` [${record.ruleType}]` : "";
+  const ruleTag = record.memory_kind === "fact" && record.tags.includes("semantic-fact")
+    ? " [fact; context only]" : record.ruleType ? ` [${record.ruleType}]` : "";
   return `- ${record.id} [${record.layer}, conf ${record.confidence.toFixed(2)}${stale}${ruleTag}] ${record.statement}`;
 }
 

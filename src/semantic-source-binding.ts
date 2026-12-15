@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { CaptureCandidate, EvidenceRecord, PatchOp } from "./types";
+import type { CaptureCandidate, EvidenceRecord, MemoryRecord, PatchOp } from "./types";
 
 /**
  * Source-v2 candidate and evidence IDs are content-addressed to the ORIGINAL
@@ -40,6 +40,51 @@ export function semanticGlobalCandidateId(sessionId: string, turnId: string, has
     .digest("hex").slice(0, 24);
 }
 
+/** Separate evidence namespace; preserve exact-span candidate identity. */
+export const SEMANTIC_FACT_TAGS = Object.freeze(["capture", "semantic-proposition", "semantic-fact"]);
+export const isSemanticFactEvidenceId = (id: string): boolean => id.startsWith("ev_sem_review_fact_");
+export function semanticFactEvidenceId(candidateId: string, hash: string, start: number, end: number): string {
+  return "ev_sem_review_fact_" + createHash("sha256")
+    .update(JSON.stringify(["fact-review-v1", candidateId, hash, start, end])).digest("hex").slice(0, 24);
+}
+export function semanticFactKey(project: string, statement: string): string {
+  return "semantic-fact:" + createHash("sha256").update(JSON.stringify([project, statement])).digest("hex");
+}
+export function hasSemanticFactRecordLineage(record: MemoryRecord): boolean {
+  return record.tags?.includes("semantic-fact") || record.evidence?.some(ref => isSemanticFactEvidenceId(ref.ref));
+}
+export function semanticFactCandidateShapeMatches(candidate: CaptureCandidate, evidence: EvidenceRecord): boolean {
+  const target = candidate.scope_targets?.[0];
+  return isSemanticFactEvidenceId(evidence.id)
+    && candidate.memory_kind === "fact" && candidate.ruleType === undefined
+    && candidate.capture_intent === undefined
+    && JSON.stringify(candidate.tags) === JSON.stringify(SEMANTIC_FACT_TAGS)
+    && candidate.source.type === "direct_user_assertion"
+    && candidate.primary_trust_class === "direct_user_assertion"
+    && candidate.promotion_eligibility === "review_only"
+    && candidate.durability_signal === "project"
+    && evidence.trust_class === "direct_user_assertion"
+    && evidence.durability_signal === "project" && evidence.scope_level === "project"
+    && candidate.scope_targets?.length === 1 && target?.type === "project"
+    && !!target.project && target.domain === undefined && evidence.scope_ref === target.project
+    && candidate.normalized_key === semanticFactKey(target.project, candidate.text)
+    && candidate.profile_id === undefined && candidate.resource_id === undefined && candidate.thread_id === undefined
+    && candidate.proposed_applies_when === undefined && candidate.proposed_does_not_apply_when === undefined
+    && candidate.proposed_known_exceptions === undefined;
+}
+function semanticFactRecordMatches(candidate: CaptureCandidate, record: MemoryRecord, project: string): boolean {
+  return record.memory_kind === "fact" && record.ruleType === undefined
+    && record.authority_plane === "belief" && record.policy_ratification === undefined
+    && JSON.stringify(record.tags) === JSON.stringify(SEMANTIC_FACT_TAGS)
+    && record.id === candidate.id.replace(/^cap_/, "mem_")
+    && record.layer === "L2" && record.scope.type === "project"
+    && record.scope.project === project && record.scope.domains === undefined
+    && record.normalized_key === semanticFactKey(project, candidate.text)
+    && record.resource_id === undefined && record.profile_id === undefined && record.thread_id === undefined
+    && record.applies_when === undefined && record.does_not_apply_when === undefined
+    && record.known_exceptions === undefined;
+}
+
 /** Shared scope/identity derivation for proof and proposal binding. */
 export function deriveSemanticSourceIdentity(candidate: CaptureCandidate, evidence: EvidenceRecord) {
   const source = candidate.capture_source;
@@ -54,7 +99,11 @@ export function deriveSemanticSourceIdentity(candidate: CaptureCandidate, eviden
   const candidateId = (global ? semanticGlobalCandidateId : semanticCandidateId)(
     source.session_id, source.turn_id, source.original_message_sha256,
     source.proposition_start, source.proposition_end, origin);
-  const evidenceId = (isSemanticReviewEvidenceId(evidence.id) ? semanticReviewEvidenceId : semanticEvidenceId)(
+  const fact = isSemanticFactEvidenceId(evidence.id);
+  if (fact ? global || !semanticFactCandidateShapeMatches(candidate, evidence)
+    : candidate.source.type === "direct_user_assertion" || candidate.primary_trust_class === "direct_user_assertion"
+      || candidate.tags?.includes("semantic-fact") || evidence.trust_class === "direct_user_assertion") return null;
+  const evidenceId = (fact ? semanticFactEvidenceId : isSemanticReviewEvidenceId(evidence.id) ? semanticReviewEvidenceId : semanticEvidenceId)(
     candidateId, source.original_message_sha256, source.proposition_start, source.proposition_end);
   return { candidateId, evidenceId, origin, global };
 }
@@ -104,7 +153,8 @@ export function semanticReviewEvidenceId(candidateId: string, hash: string, star
 }
 export const isSemanticReviewEvidenceId = (id: string): boolean => id.startsWith("ev_sem_review_");
 export const semanticEvidenceNote = (id: string): string =>
-  isSemanticReviewEvidenceId(id) ? "capture_evidence_semantic_review_v1" : "capture_evidence_semantic_v1";
+  isSemanticFactEvidenceId(id) ? "capture_evidence_semantic_fact_v1"
+    : isSemanticReviewEvidenceId(id) ? "capture_evidence_semantic_review_v1" : "capture_evidence_semantic_v1";
 
 /** Hold later subset assessments when review evidence exists for the same
  * original turn. Not a defense against arbitrary store deletion/rewrite. */
@@ -193,8 +243,8 @@ export function semanticProposalSourceBindingMatches(
     || evidence.source_turn_id !== source.turn_id
     || evidence.source_message_sha256 !== source.original_message_sha256
     || evidence.source_identity_quality !== "observed_session_id"
-    || evidence.trust_class !== "direct_user_instruction"
-    || candidate.source.type !== "direct_user_instruction"
+    || evidence.trust_class !== (isSemanticFactEvidenceId(expectedEvidenceId) ? "direct_user_assertion" : "direct_user_instruction")
+    || candidate.source.type !== evidence.trust_class
     || evidence.redaction_status !== "none"
     || evidence.source_summary !== candidate.text
     || evidence.scope_level !== (global ? "global" : "project")
@@ -213,6 +263,8 @@ export function semanticProposalSourceBindingMatches(
     || !op.record || op.record.statement !== candidate.text
     || op.record.scope.type !== (global ? "global" : "project")
     || op.record.scope.project !== (global ? undefined : origin)
+    || (isSemanticFactEvidenceId(expectedEvidenceId) && !semanticFactRecordMatches(candidate, op.record, origin))
+    || (!isSemanticFactEvidenceId(expectedEvidenceId) && hasSemanticFactRecordLineage(op.record))
     || (global && (op.record.scope.domains !== undefined || op.record.layer !== "L2"
       || op.record.id !== candidate.id.replace(/^cap_/, "mem_")
       || op.record.resource_id !== undefined || op.record.profile_id !== undefined))
