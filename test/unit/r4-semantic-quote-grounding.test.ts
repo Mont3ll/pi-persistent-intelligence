@@ -2,8 +2,8 @@ import {describe,expect,test} from "bun:test";
 import {semanticRequest,inspectQuoteSemanticProposal,inspectSemanticProposal,validateSemanticProposal} from "../../src/semantic-assessment";
 const original={sessionId:"s",turnId:"t",text:"🙂 Use UTC. For today, skip the check."};
 const request=semanticRequest(original,"quotes");
-const standing={quote:"Use UTC.",disposition:"durable",endorsement:"direct_user",duration:"standing",scope:"project"};
-const temporary={quote:"For today, skip the check.",disposition:"temporary",endorsement:"direct_user",duration:"bounded",scope:"session"};
+const standing={quote:"Use UTC.",disposition:"durable",endorsement:"direct_user",duration:"standing",scope:"project"} as const;
+const temporary={quote:"For today, skip the check.",disposition:"temporary",endorsement:"direct_user",duration:"bounded",scope:"session"} as const;
 const envelope=(propositions:unknown[],req=request)=>({version:1,sourceHash:req.source.hash,outcome:"proposed",propositions});
 describe("explicit quote-only wire protocol",()=>{
  test("deterministic UTF-16 positions, sorted detached output, original strict review",()=>{
@@ -13,7 +13,9 @@ describe("explicit quote-only wire protocol",()=>{
   expect(result.review.canApply).toBe(false);
   expect(result.review.result.propositions).toEqual([
    {start:3,end:11,...standing},{start:12,end:original.text.length,...temporary}]);
-  expect(result.review).toEqual(validateSemanticProposal(semanticRequest(original),result.review.result));
+  const legacy=validateSemanticProposal(semanticRequest(original),result.review.result);
+  if(legacy.status!=="proposal_only")throw Error("expected_legacy_proposal");
+  expect(result.review).toEqual(legacy);
   expect(Object.isFrozen(result.review.result.propositions[0])).toBe(true);
  });
  test("legacy request and wire are not interchangeable and no offset repair",()=>{
@@ -35,7 +37,9 @@ describe("explicit quote-only wire protocol",()=>{
   for(const [raw,diagnostic] of [
    [envelope([standing,{...temporary,quote:"missing"}]),"quote_not_found"],
    [envelope([standing,{...standing,quote:"UTC."}]),"overlapping_spans"],
-   [envelope([standing,standing]),"overlapping_spans"],
+   [envelope([standing,{...standing}]),"overlapping_spans"],
+   // In-process aliased object identity is rejected before span validation.
+   [envelope([standing,standing]),"malformed_assessment"],
    [envelope([standing,{...temporary,scope:"forever"}]),"label_scope"],
    [envelope([standing,{...temporary,duration:"permanent"}]),"label_duration"],
   ] as const){
