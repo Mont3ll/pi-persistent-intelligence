@@ -9,7 +9,7 @@ import { scanSecrets, shouldBlockPersistence } from "./secret-scanner";
 import { buildCandidateTrustMetadata } from "./trust";
 import { isTombstonedRecord } from "./tombstones";
 import type { OriginalTurn } from "./semantic-assessment";
-import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION, SEMANTIC_GLOBAL_CAPTURE_CLASSIFICATION, isGlobalSemanticReviewCandidate, isMixedSemanticReviewCandidate, type SemanticCapturePlan } from "./semantic-capture-plan";
+import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION, SEMANTIC_GLOBAL_CAPTURE_CLASSIFICATION, isGlobalSemanticReviewCandidate, isMixedSemanticReviewCandidate, isTypedInstructionReviewCandidate, type SemanticCapturePlan } from "./semantic-capture-plan";
 import type { CaptureCandidate } from "./types";
 
 export interface SemanticMaterializationSummary {
@@ -56,7 +56,7 @@ export function materializeSemanticCaptureCandidates(
   const current = new Set(listCandidates(root).map(candidate => candidate.id));
   let mixedExisting = false;
   for (const entry of plan.entries) {
-    const mixedReview = isMixedSemanticReviewCandidate(plan, entry);
+    const mixedReview = isMixedSemanticReviewCandidate(plan, entry) || isTypedInstructionReviewCandidate(plan, entry);
     const globalReview = isGlobalSemanticReviewCandidate(plan, entry);
     const factReview = entry.proposedMemoryKind === "fact" && entry.route === "review_required"
       && entry.reason === "fact_requires_review" && entry.projectId === verifiedProjectId;

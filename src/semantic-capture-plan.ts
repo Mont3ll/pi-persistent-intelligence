@@ -26,6 +26,8 @@ export type SemanticCaptureReason =
   | "multi_proposition_requires_review"
   | "oversized_proposition"
   | "fact_requires_review"
+  | "typed_instruction_requires_review"
+  | "typed_kind_requires_review"
   | "model_abstained"
   | "untrusted_source";
 
@@ -60,6 +62,15 @@ export function isMixedSemanticReviewCandidate(plan: SemanticCapturePlan, entry:
     && entry.reason === "multi_proposition_requires_review"
     && !!entry.projectId && entry.quote.length > 0 && entry.quote.length <= 300
     && entry.automaticPromotionAuthorized === false;
+}
+
+/** Explicit typed instructions always accrue through the supervised review
+ * namespace, even for a singleton whole turn. No automatic permit is added. */
+export function isTypedInstructionReviewCandidate(plan: SemanticCapturePlan, entry: SemanticCaptureEntry): boolean {
+  return plan.outcome === "proposed" && entry.route === "review_required"
+    && entry.reason === "typed_instruction_requires_review" && !!entry.projectId
+    && entry.quote.length > 0 && entry.quote.length <= 300
+    && entry.automaticPromotionAuthorized === false && entry.proposedMemoryKind === undefined;
 }
 
 /** Global accrual never implies automatic authority or a project downgrade. */
@@ -131,7 +142,9 @@ export function planSemanticCapture(
   const mixed = ps.length !== 1;
   const entries: SemanticCaptureEntry[] = [];
   for (const p of ps) {
-    if (original.text.slice(p.start, p.end) !== p.quote) {
+    // Typed reviews must go through the explicit typed planner. Never erase
+    // their kind by treating them as legacy instruction proposals.
+    if (Object.hasOwn(p, "kind") || original.text.slice(p.start, p.end) !== p.quote) {
       return Object.freeze({ ...base, outcome: "abstain", entries: Object.freeze([]) });
     }
     const [proposedRoute, proposedReason] = route(p, mixed);
