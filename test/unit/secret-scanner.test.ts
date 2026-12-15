@@ -72,3 +72,15 @@ describe("credential literal privacy coverage",()=>{
   }
  });
 });
+
+ test("quoted descriptions are medium confidence, recognized credential values stay high",()=>{
+  for(const input of ['The password is "stored in the secret manager".','The API key is "managed externally".']){
+   const scan=scanSecrets(input);
+   expect(scan.findings.some(f=>f.confidence==="medium")).toBe(true);
+   expect(shouldBlockPersistence(scan)).toBe(false);
+  }
+  const fixture=["sk","test","FixtureOnly"+"0123456789".repeat(3)].join("_");
+  expect(shouldBlockPersistence(scanSecrets('The password is "'+fixture+'".'))).toBe(true);
+  expect(shouldBlockPersistence(scanSecrets('The password is "a synthetic literal passphrase".'))).toBe(true);
+  expect(shouldBlockPersistence(scanSecrets('PASSWORD="managed externally"'))).toBe(true);
+ });

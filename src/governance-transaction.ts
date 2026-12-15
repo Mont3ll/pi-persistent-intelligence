@@ -12,7 +12,7 @@ export { StaleCanonicalGenerationError } from "./governance-writer-lock";
 export type GovernanceTransactionStage = "validated" | "staged" | "intent_written" | "canonical_published" | "generation_published" | "projections_derived" | "complete";
 export interface PrivacyManifestSnapshotCommitment { original: string; working: string; }
 export interface GovernanceTransactionManifest { transaction_id: string; stage: GovernanceTransactionStage; expected_generation: number; next_generation: number; created_at: string; updated_at: string; result?: MemoryPatch; privacy_manifest_snapshot?: boolean; privacy_snapshot_commitment?: PrivacyManifestSnapshotCommitment; }
-export interface GovernanceTransactionOptions { transactionId: string; expectedGeneration?: number; now: string; faultAfterStage?: GovernanceTransactionStage; snapshotPrivacyManifests?: boolean; }
+export interface GovernanceTransactionOptions { transactionId: string; expectedGeneration?: number; now: string; faultAfterStage?: GovernanceTransactionStage; snapshotPrivacyManifests?: boolean; privacyPurgeOpIds?: readonly string[]; }
 export class GovernanceRecoveryBlockedError extends Error { constructor(message: string) { super(message); this.name = "GovernanceRecoveryBlockedError"; } }
 
 function safeTransactionId(value: string): string { if (!value || basename(value) !== value || value === "." || value === "..") throw new Error("Invalid governance transaction ID"); return value.replace(/[^a-zA-Z0-9_.-]/g, "_"); }
@@ -359,7 +359,12 @@ export function runGovernanceTransaction(root: string, options: GovernanceTransa
     maybeFault(options, "validated"); const workspace = cloneLiveStore(root, transactionId, options.snapshotPrivacyManifests === true); let durableIntent = false;
     try {
       const beforeCanonical = fingerprint(root, CANONICAL_ENTRIES); const result = mutateWorkspace(workspace); const canonicalChanged = beforeCanonical !== fingerprint(workspace, CANONICAL_ENTRIES);
-      if (!canonicalChanged) { publishEntries(root, workspace, AUXILIARY_ENTRIES); rmSync(transactionDirectory(root, transactionId), { recursive: true, force: true }); return result; }
+      // Even an already-redacted target can require historical receipt cleanup.
+      // A successful explicit purge must publish its privacy snapshots via
+      // durable intent, not the auxiliary-only no-canonical-change shortcut.
+      const privacyApplied = options.snapshotPrivacyManifests === true
+        && options.privacyPurgeOpIds?.some(id => result.applied_ops.includes(id));
+      if (!canonicalChanged && !privacyApplied) { publishEntries(root, workspace, AUXILIARY_ENTRIES); rmSync(transactionDirectory(root, transactionId), { recursive: true, force: true }); return result; }
       writeImmutableAttemptReceipt(workspace, transactionId, result);
       const privacyCommitment = options.snapshotPrivacyManifests ? snapshotCommitment(workspace) : undefined;
       manifest = { ...manifest, stage: "staged", updated_at: options.now, result }; maybeFault(options, "staged");

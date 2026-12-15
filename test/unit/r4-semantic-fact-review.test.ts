@@ -12,8 +12,8 @@ import { materializeSemanticCaptureCandidates } from "../../src/semantic-capture
 import { listCandidates, replaceCandidates } from "../../src/inbox";
 import { readEvidenceRecords } from "../../src/evidence";
 import { readCanonicalGeneration } from "../../src/governance-generation";
-import { loadActiveRecords, slugifyProject } from "../../src/store";
-import { isTombstonedRecord } from "../../src/tombstones";
+import { loadActiveRecords, loadAllRecords, slugifyProject, unsafeUpdateMemoryRecord } from "../../src/store";
+import { isTombstonedRecord, readDeletionTombstones } from "../../src/tombstones";
 import { renderMemoryMarkdown } from "../../src/render";
 import { promoteSemanticTurnAutomatically } from "../../src/semantic-auto-promote";
 import { curateInbox } from "../../src/curator";
@@ -209,4 +209,42 @@ describe("R4 factual privacy and lifecycle correction",()=>{
    expect(loadActiveRecords(f.root)).toEqual([record]);expect(readCanonicalGeneration(f.root)).toBe(1);
   }finally{f.close();}
  });
+});
+
+test("audit deletion then privacy escalation actually redacts typed fact and historical receipt", async()=>{
+ const f=setup();try{
+  f.run();const proposal=f.proposal(),op=proposal.ops[0]!;
+  const opts={now,selectedOpIds:[op.op_id],trustedTranscriptOptions:f.trustedTranscriptOptions};
+  expect(applyPatch(f.root,proposal,opts).applied_ops).toEqual([op.op_id]);
+  const record=loadActiveRecords(f.root)[0]!;
+  const deletion=(mode:"audit_preserving"|"privacy_purge"):MemoryPatch=>({
+   ...proposal,patch_id:proposal.patch_id+"_"+mode,generated_by:"manual",mode:"supervised",
+   ops:[{op_id:"remove",op:"delete",target_id:record.id,deletion_mode:mode,deletion_reason:"privacy_sensitive",risk:"high",default_selected:false}],
+   status:"proposed",applied_at:null,applied_ops:[],skipped_ops:[],
+  });
+  const audit=deletion("audit_preserving"),purge=deletion("privacy_purge");
+  expect(applyPatch(f.root,audit,{now,selectedOpIds:["remove"]}).applied_ops).toEqual(["remove"]);
+  expect(loadAllRecords(f.root)[0]?.statement).toBe(fact);
+  expect(readEvidenceRecords(f.root)[0]?.redaction_status).toBe("none");
+  const originalTomb=readDeletionTombstones(f.root)[0]!;
+  expect(originalTomb.deletion_mode).toBe("audit_preserving");
+  expect(readCanonicalGeneration(f.root)).toBe(2);
+  expect(unsafeUpdateMemoryRecord(f.root,record.id,row=>({...row,status:"active"}))).toBe(false);
+  const receipt=applyPatch(f.root,purge,{now:"2026-12-15T13:00:00.000Z",selectedOpIds:["remove"]});
+  expect(receipt.applied_ops).toEqual(["remove"]);
+  expect(readCanonicalGeneration(f.root)).toBe(3);
+  expect(loadAllRecords(f.root)[0]).toMatchObject({status:"deleted",statement:"[deleted]",tags:[]});
+  expect(readEvidenceRecords(f.root)[0]).toMatchObject({source_summary:"[deleted]",redaction_status:"deleted"});
+  expect(JSON.stringify(listCandidates(f.root))).not.toContain(fact);
+  const tombs=readDeletionTombstones(f.root);
+  expect(tombs).toHaveLength(1);
+  expect(tombs[0]).toMatchObject({id:originalTomb.id,deletion_mode:"privacy_purge",privacy_purged_at:"2026-12-15T13:00:00.000Z"});
+  expect(loadAllRecords(f.root)[0]?.evidence[0]?.ref).toBe(originalTomb.id);
+  expect(JSON.stringify(applyPatch(f.root,proposal,opts))).not.toContain(fact);
+  expect(f.run().created).toBe(0);expect(f.run(f.legacy()).created).toBe(0);
+  expect(loadActiveRecords(f.root)).toHaveLength(0);
+  expect(readCanonicalGeneration(f.root)).toBe(3);
+  const recall=await buildRetrievalContext(f.root,{cwd:f.project,prompt:"What pressure unit does the sensor report?",today:"2026-12-16",useQmd:false});
+  expect(recall.markdown).not.toContain(fact);
+ }finally{f.close();}
 });

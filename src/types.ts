@@ -266,6 +266,7 @@ export interface DeletionTombstone {
   deleted_at: string;
   deletion_mode: DeletionMode;
   deletion_reason: DeletionReason;
+  privacy_purged_at?: string;
   content_hash?: string;
   content_removed: true;
 }

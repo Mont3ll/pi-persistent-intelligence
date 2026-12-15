@@ -129,8 +129,9 @@ function matchingLegacyReceipt(
 export function applyPatch(root: string, patch: MemoryPatch, options: ApplyPatchOptions): MemoryPatch {
   validatePatchId(patch.patch_id);
 
-  const privacyPurgeRequested = selectedOps(patch, options.selectedOpIds).some(
-    (op) => op.op === "delete" && op.deletion_mode === "privacy_purge");
+  const privacyPurgeOpIds = selectedOps(patch, options.selectedOpIds).filter(
+    (op) => op.op === "delete" && op.deletion_mode === "privacy_purge").map(op => op.op_id);
+  const privacyPurgeRequested = privacyPurgeOpIds.length > 0;
   // Recovery formerly discarded missing-manifest directories before purge
   // snapshot preflight could see them. Check the complete path inventory
   // first, then allow valid interrupted intents to recover, then enforce
@@ -178,6 +179,7 @@ export function applyPatch(root: string, patch: MemoryPatch, options: ApplyPatch
       // Historical governance results are redacted in a recoverable workspace
       // only for selected privacy-purge operations.
       snapshotPrivacyManifests: privacyPurgeRequested,
+      privacyPurgeOpIds,
       expectedGeneration: options.expectedGeneration,
       now: options.now,
       faultAfterStage: options.faultAfterStage,
