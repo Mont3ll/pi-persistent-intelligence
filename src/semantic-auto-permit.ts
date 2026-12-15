@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { CaptureCandidate, EvidenceRecord, MemoryPatch, PatchOp } from "./types";
 import type { OriginalTurn } from "./semantic-assessment";
 import type { SemanticCapturePlan } from "./semantic-capture-plan";
-import { isSemanticReviewEvidenceId } from "./semantic-source-binding";
+import { isSemanticReviewEvidenceId, semanticCandidateCoversWholeTurn } from "./semantic-source-binding";
 
 /**
  * Single-invocation, in-memory authorization for the narrowly vetted R4
@@ -56,7 +56,8 @@ export function issueSemanticAutoPermit(input: {
       && entry.projectId === projectId
       && entry.originalSourceSha256 === hash
       && entry.automaticPromotionAuthorized === false
-      && original.text.slice(entry.start, entry.end) === entry.quote;
+      && entry.start === 0 && entry.end === original.text.length
+      && entry.quote === original.text;
   };
   if (!Number.isSafeInteger(proposalGeneration) || proposalGeneration < 0
     || !expectedPlan(first) || !expectedPlan(second)
@@ -70,6 +71,8 @@ export function issueSemanticAutoPermit(input: {
     || op.candidate_id !== candidate.id || !candidate.id.startsWith("cap_sem_")
     || candidate.id.startsWith("cap_sem_global_")
     || candidate.capture_source?.version !== 2
+    || !semanticCandidateCoversWholeTurn(candidate)
+    || candidate.text !== original.text
     || candidate.capture_source.global_origin_project_id !== undefined
     || candidate.capture_source.session_id !== original.sessionId
     || candidate.capture_source.turn_id !== original.turnId
@@ -103,6 +106,7 @@ export function permitsSemanticAutoOperation(
   const issued = permits.get(permit);
   const source = candidate.capture_source;
   if (!issued || !source || source.version !== 2
+    || !semanticCandidateCoversWholeTurn(candidate)
     || Date.now() < issued.issuedAtMs
     || Date.now() - issued.issuedAtMs > MAX_PERMIT_AGE_MS) return false;
   return issued.proposalGeneration === canonicalGeneration

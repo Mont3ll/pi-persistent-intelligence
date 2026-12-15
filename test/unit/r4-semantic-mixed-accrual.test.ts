@@ -89,19 +89,14 @@ describe("R4 mixed project proposition accrual without automatic authority", () 
       expect(readCanonicalGeneration(f.root)).toBe(0);
     } finally { f.close(); }
   });
-  test("a mixed second assessment fences a previously pending singleton without duplicating its text", async () => {
+  test("a later mixed assessment fences a previously pending partial singleton without duplicating its text", async () => {
     const f = setup();
     try {
-      let calls = 0;
-      const result = await promoteSemanticTurnAutomatically({
-        root: f.root, original, projectId: f.projectId, now,
-        trustedTranscriptOptions: f.trustedTranscriptOptions,
-        adapter: { assess: async req => ({
-          version: 1, sourceHash: req.source.hash, outcome: "proposed",
-          propositions: ++calls === 1 ? [ps[0]!] : [ps[0]!, ps[2]!],
-        }) },
-      });
-      expect(calls).toBe(2);
+      const first=await f.run([ps[0]!]);
+      expect(first.reason).toBe("semantic_partial_turn_requires_review");
+      expect(f.calls()).toBe(1);
+      const result=await f.run([ps[0]!, ps[2]!]);
+      expect(f.calls()).toBe(2);
       expect(result.applied_ops).toBe(0);
       expect(listCandidates(f.root)).toHaveLength(1);
       const rows = readEvidenceRecords(f.root);
@@ -117,15 +112,7 @@ describe("R4 mixed project proposition accrual without automatic authority", () 
   test("interrupted singleton evidence is recovered without duplicate supporting rows", async () => {
     const f = setup();
     try {
-      let calls = 0;
-      await promoteSemanticTurnAutomatically({
-        root: f.root, original, projectId: f.projectId, now,
-        trustedTranscriptOptions: f.trustedTranscriptOptions,
-        adapter: { assess: async req => ({
-          version: 1, sourceHash: req.source.hash, outcome: "proposed",
-          propositions: ++calls === 1 ? [ps[0]!] : [{ ...ps[0]!, endorsement: "quoted" }],
-        }) },
-      });
+      expect((await f.run([ps[0]!])).reason).toBe("semantic_partial_turn_requires_review");
       const ev = readEvidenceRecords(f.root)[0]!;
       // Simulate a capture interrupted after the evidence write in a disposable store.
       replaceCandidates(f.root, []);

@@ -59,6 +59,42 @@ export function deriveSemanticSourceIdentity(candidate: CaptureCandidate, eviden
   return { candidateId, evidenceId, origin, global };
 }
 
+/** Negative-only auto eligibility. Do not infer completeness from the number
+ * of model propositions. Require the exact whole original turn, including
+ * whitespace/punctuation, and bind it to the persisted full-message digest.
+ * Transcript proof independently checks the source's actual length and hash.
+ * This is coverage, NOT proof of semantic correctness or a single instruction.
+ */
+export function semanticCandidateCoversWholeTurn(candidate: CaptureCandidate): boolean {
+  const source = candidate.capture_source;
+  return source?.version === 2
+    && typeof candidate.text === "string"
+    && candidate.text.length > 0 && candidate.text.length <= 300
+    && source.proposition_start === 0
+    && source.proposition_end === candidate.text.length
+    && source.original_character_count === candidate.text.length
+    && source.persisted_excerpt_character_count === candidate.text.length
+    && createHash("sha256").update(candidate.text).digest("hex") === source.original_message_sha256;
+}
+
+/** A prior partial semantic capture is a negative-only hold even if a later
+ * assessor labels the entire turn as one proposition. Older singleton evidence
+ * already contains the full-message hash and exact excerpt; no migration or
+ * trusted persisted eligibility flag is needed. Review evidence remains an
+ * independent hold. Not a defense against arbitrary store deletion/rewrite.
+ */
+export function semanticTurnHasPartialEvidence(
+  evidence: readonly EvidenceRecord[], sessionId: string, turnId: string, hash: string,
+): boolean {
+  return evidence.some(ev =>
+    (ev.id.startsWith("ev_sem_") || ev.notes === "capture_evidence_semantic_v1"
+      || ev.notes === "capture_evidence_semantic_review_v1")
+    && ev.source_session_id === sessionId && ev.source_turn_id === turnId
+    && ev.source_message_sha256 === hash
+    && (typeof ev.source_summary !== "string"
+      || createHash("sha256").update(ev.source_summary).digest("hex") !== hash));
+}
+
 /** Separate content-derived review evidence identity; candidate identity
  * stays unchanged so replay cannot duplicate a source span. */
 export function semanticReviewEvidenceId(candidateId: string, hash: string, start: number, end: number): string {

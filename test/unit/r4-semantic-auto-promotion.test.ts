@@ -14,17 +14,22 @@ import { buildRetrievalContext } from "../../src/retriever";
 import { resolveProjectIdentity } from "../../src/profile";
 import { curateInbox } from "../../src/curator";
 import { applyPatch } from "../../src/patch";
+import { semanticRequest, validateSemanticProposal } from "../../src/semantic-assessment";
+import { planSemanticCapture } from "../../src/semantic-capture-plan";
+import { issueSemanticAutoPermit } from "../../src/semantic-auto-permit";
+import { semanticAutoCurrentStateAllowsNewAdd } from "../../src/semantic-auto-current-state";
+import { semanticCandidateCoversWholeTurn } from "../../src/semantic-source-binding";
+import type { MemoryPatch } from "../../src/types";
 import type { SemanticAdapter, OriginalTurn, SemanticRequest } from "../../src/semantic-assessment";
 
 const now = "2026-11-08T10:00:00.000Z";
 const instruction = "For this project, always run the lapis release integrity check.";
-const prefix = "A short operational report with no memory directive. ".repeat(12);
 const original: OriginalTurn = {
   sessionId: "session-semantic-auto", turnId: "entry-semantic-auto-A",
-  text: prefix + instruction,
+  text: instruction,
 };
 
-function fixture(enabled: boolean) {
+function fixture(enabled: boolean, source: OriginalTurn = original) {
   const tmp = mkdtempSync(join(tmpdir(), "pi-sem-auto-"));
   const root = join(tmp, "store"), project = join(tmp, "project"), sessions = join(tmp, "sessions");
   mkdirSync(project, { recursive: true });
@@ -37,9 +42,9 @@ function fixture(enabled: boolean) {
   }));
   const sessionFile = join(sessions, "session.jsonl");
   writeFileSync(sessionFile, [
-    JSON.stringify({ type: "session", id: original.sessionId, cwd: project }),
-    JSON.stringify({ type: "message", id: original.turnId,
-      message: { role: "user", content: [{ type: "text", text: original.text }] } }),
+    JSON.stringify({ type: "session", id: source.sessionId, cwd: project }),
+    JSON.stringify({ type: "message", id: source.turnId,
+      message: { role: "user", content: [{ type: "text", text: source.text }] } }),
     "",
   ].join("\n"));
   return { tmp, root, project, projectId, sessions, sessionFile };
@@ -79,7 +84,7 @@ describe("R4 opt-in semantic auto L2 guarded end-to-end (isolated stores)", () =
     } finally { rmSync(f.tmp, { recursive: true, force: true }); }
   });
 
-  test("one late directly endorsed project rule automatically applies once with source proof", async () => {
+  test("one whole-turn directly endorsed project rule automatically applies once with source proof", async () => {
     const f = fixture(true), a = adapterFor();
     try {
       const run = () => promoteSemanticTurnAutomatically({
@@ -113,6 +118,87 @@ describe("R4 opt-in semantic auto L2 guarded end-to-end (isolated stores)", () =
       expect(loadActiveRecords(f.root)).toHaveLength(1);
       expect(readCanonicalGeneration(f.root)).toBe(1);
     } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+
+  for (const text of [
+    "🧪 " + "An operational report. ".repeat(16) + instruction,
+    "I am quoting this, not adopting it: " + instruction,
+    instruction + " For today only, skip it.",
+    " " + instruction,
+    instruction + "\n",
+  ]) {
+    test("exact subspan accrues once but never receives automatic authority: " + JSON.stringify(text), async () => {
+      const source = {...original,text};
+      const f=fixture(true,source);
+      try {
+        const start=text.indexOf(instruction);
+        const raw={...assessed(),sourceHash:semanticRequest(source).source.hash,
+          propositions:[{...assessed().propositions[0]!,start,end:start+instruction.length}]};
+        const a=adapterFor(()=>raw);
+        const options={root:f.root,projectId:f.projectId,original:source,now,
+          trustedTranscriptOptions:{trustedSessionDirs:[f.sessions]},adapter:a.adapter};
+        const result=await promoteSemanticTurnAutomatically(options);
+        expect(result).toMatchObject({status:"candidate_created",reason:"semantic_partial_turn_requires_review",applied_ops:0,candidates_created:1});
+        expect(a.calls()).toBe(1);
+        const candidate=listCandidates(f.root)[0]!;
+        const evidence=readEvidenceRecords(f.root)[0]!;
+        expect(candidate.promotion_eligibility).toBe("review_only");
+        expect(semanticCandidateCoversWholeTurn(candidate)).toBe(false);
+        expect(semanticAutoCurrentStateAllowsNewAdd(f.root,candidate)).toBe(false);
+        if(candidate.capture_source?.version!==2)throw Error("expected_v2_source");
+        expect(semanticCandidateCoversWholeTurn({...candidate,capture_source:{...candidate.capture_source,
+          proposition_start:0,proposition_end:candidate.text.length,original_character_count:candidate.text.length}})).toBe(false);
+        expect((await promoteSemanticTurnAutomatically(options)).applied_ops).toBe(0);
+        expect(readEvidenceRecords(f.root)).toHaveLength(1);
+        const req=semanticRequest(source);
+        const plan=planSemanticCapture(source,validateSemanticProposal(req,raw),f.projectId);
+        const supervised=curateInbox(f.root,{now,mode:"supervised",minEvidenceCount:1,
+          trustedTranscriptOptions:options.trustedTranscriptOptions});
+        const selected=supervised.ops[0]!;
+        expect(selected).toBeDefined();
+        expect(selected.default_selected).toBe(false);
+        const op={...selected,default_selected:true};
+        const patch:MemoryPatch={...supervised,patch_id:supervised.patch_id+"_forged_partial",mode:"auto",ops:[op]};
+        expect(issueSemanticAutoPermit({original:source,first:plan,second:plan,candidate,evidence,
+          projectId:f.projectId,proposalGeneration:0,patch,op})).toBeNull();
+        expect(applyPatch(f.root,patch,{now,selectedOpIds:[op.op_id],expectedGeneration:0,
+          trustedTranscriptOptions:options.trustedTranscriptOptions}).applied_ops).toHaveLength(0);
+        expect(readCanonicalGeneration(f.root)).toBe(0);
+        expect(loadActiveRecords(f.root)).toHaveLength(0);
+        // Only explicitly authorized benign partial fixture demonstrates a
+        // supervised write. Negative quoted/temporary cases must never write.
+        if(text.startsWith("🧪")) {
+          const receipt=applyPatch(f.root,supervised,{now,selectedOpIds:[selected.op_id],
+            trustedTranscriptOptions:options.trustedTranscriptOptions});
+          expect(receipt.applied_ops).toEqual([selected.op_id]);
+          expect(readCanonicalGeneration(f.root)).toBe(1);
+          expect(loadActiveRecords(f.root)[0]?.statement).toBe(instruction);
+        }
+      } finally {rmSync(f.tmp,{recursive:true,force:true});}
+    });
+  }
+
+  test("prior partial evidence blocks later full-turn singleton reinterpretation",async()=>{
+    const source={...original,text:instruction+" For today, skip the optional visual check."};
+    const f=fixture(true,source);
+    try{
+      const req=semanticRequest(source);
+      const raw={...assessed(),sourceHash:req.source.hash};
+      const first=adapterFor(()=>raw);
+      const options={root:f.root,original:source,projectId:f.projectId,now,
+        trustedTranscriptOptions:{trustedSessionDirs:[f.sessions]}};
+      expect((await promoteSemanticTurnAutomatically({...options,adapter:first.adapter})).reason).toBe("semantic_partial_turn_requires_review");
+      const whole=adapterFor(()=>({...raw,propositions:[{...raw.propositions[0]!,quote:source.text,end:source.text.length}]}));
+      const result=await promoteSemanticTurnAutomatically({...options,adapter:whole.adapter});
+      expect(result.applied_ops).toBe(0);
+      expect(whole.calls()).toBe(1);
+      expect(readCanonicalGeneration(f.root)).toBe(0);
+      expect(loadActiveRecords(f.root)).toHaveLength(0);
+      const candidate=listCandidates(f.root).find(c=>c.text===source.text)!;
+      expect(candidate).toBeDefined();
+      expect(semanticCandidateCoversWholeTurn(candidate)).toBe(true);
+      expect(semanticAutoCurrentStateAllowsNewAdd(f.root,candidate)).toBe(false);
+    }finally{rmSync(f.tmp,{recursive:true,force:true});}
   });
 
   for (const variant of [
