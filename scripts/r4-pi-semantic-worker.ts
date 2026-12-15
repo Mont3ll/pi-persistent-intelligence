@@ -18,7 +18,7 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { inspectSemanticProposal, inspectQuoteSemanticProposal, type SemanticDiagnostic, type SemanticRequest } from "../src/semantic-assessment";
+import { inspectSemanticProposal, inspectQuoteSemanticProposal, inspectTypedSemanticProposal, type SemanticDiagnostic, type SemanticRequest } from "../src/semantic-assessment";
 import { assertSuccessfulSemanticCompletion } from "../src/semantic-completion";
 import { parseCanonicalWorkerRequest, sanitizeCanonicalResponse } from "../src/semantic-canonical-wire";
 import { CANONICAL_CONTEXT_MAX_BYTES } from "../src/semantic-canonical-context";
@@ -51,7 +51,8 @@ async function run(): Promise<void> {
   const subscription=args[0]==="--subscription";
   const mode=subscription?args.slice(1):args;
   const canonical=mode.length===1 && mode[0]==="--canonical";
-  const quoteOnly:SubscriptionPropositionMode=subscription&&mode.length===1&&mode[0]==="--quote-v2"
+  const quoteOnly:SubscriptionPropositionMode=subscription&&mode.length===1&&mode[0]==="--typed-quote-v1"
+    ?"quotes-typed-v1":subscription&&mode.length===1&&mode[0]==="--quote-v2"
     ?"quotes-v2":subscription&&mode.length===1&&mode[0]==="--quote";
   if (mode.length && !canonical && !quoteOnly) throw new Error("invalid_worker_mode");
   const provider = process.env.PI_R4_PI_PROVIDER?.trim();
@@ -197,7 +198,7 @@ async function run(): Promise<void> {
     let diagnostic:SemanticDiagnostic|undefined;
     if(subscription){
       const request=parseSubscriptionPropositionRequest(parsed,quoteOnly);
-      const inspected=quoteOnly?inspectQuoteSemanticProposal(request,output):inspectSemanticProposal(request,output);
+      const inspected=quoteOnly==="quotes-typed-v1"?inspectTypedSemanticProposal(request,output):quoteOnly?inspectQuoteSemanticProposal(request,output):inspectSemanticProposal(request,output);
       const review=inspected.review;
       diagnostic=inspected.diagnostic;
       output=review.status==="proposal_only"?review.result:review.reason==="model_abstained"

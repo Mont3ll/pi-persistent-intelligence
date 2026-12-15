@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseSemanticBenchmark, scoreSemanticBenchmark } from "./semantic-benchmark";
-import { semanticRequest, validateSemanticProposal, type SemanticDiagnostic, type SemanticAdapter, type SemanticRequest } from "./semantic-assessment";
+import {parseTypedSemanticBenchmark,scoreTypedSemanticBenchmark} from "./semantic-typed-benchmark";
+import { semanticRequest, validateSemanticProposal, inspectTypedSemanticProposal, type SemanticDiagnostic, type SemanticAdapter, type SemanticRequest } from "./semantic-assessment";
 
 import { prepareCanonicalBenchmark, scoreCanonicalBenchmark } from "./semantic-canonical-benchmark";
 import type { CanonicalContextRequest } from "./semantic-canonical-context";
@@ -10,7 +11,7 @@ import { sanitizeCanonicalResponse } from "./semantic-canonical-wire";
 import { SUBSCRIPTION_PROVIDER, SUBSCRIPTION_MODEL, SUBSCRIPTION_ENDPOINT, readSubscriptionResult, parseSubscriptionPropositionRequest, subscriptionPropositionFormat, subscriptionPropositionProtocol, type SubscriptionPropositionMode } from "./semantic-subscription";
 
 type Partition = "development" | "holdout";
-type Protocol = "propositions" | "propositions-quote-v1" | "propositions-quote-v2" | "canonical-relations-v1";
+type Protocol = "propositions" | "propositions-quote-v1" | "propositions-quote-v2" | "propositions-typed-quote-v1" | "canonical-relations-v1";
 type Manifest = Readonly<{
   version: 1 | 2 | 3; protocol?: Protocol; requestSetSha256?: string;
   authFile?: string; thinkingLevel?: "low"; usagePolicy?: "included-only"; datasetSha256: string; partition: Partition;
@@ -33,7 +34,7 @@ const keys = ["version","datasetSha256","partition","dataClass","mode","provider
 
 function readManifest(raw: string, protocol: Protocol, subscription = false): Manifest {
   const canonical = protocol === "canonical-relations-v1";
-  if((protocol==="propositions-quote-v1"||protocol==="propositions-quote-v2")&&!subscription)throw Error("invalid_run_manifest");
+  if((protocol==="propositions-quote-v1"||protocol==="propositions-quote-v2"||protocol==="propositions-typed-quote-v1")&&!subscription)throw Error("invalid_run_manifest");
   const requiredKeys = subscription ? [...keys,"protocol","requestSetSha256","authFile","thinkingLevel","usagePolicy"].sort()
     : canonical ? [...keys, "protocol", "requestSetSha256"].sort() : keys;
   if (Buffer.byteLength(raw) > 16_384) throw new Error("invalid_run_manifest");
@@ -102,7 +103,7 @@ function planRequests<R>(manifestRaw: string, goldRaw: string, protocol: Protoco
 }
 
 function propositionRequests(raw:string,partition:Partition,quoteOnly:SubscriptionPropositionMode=false) {
-  return parseSemanticBenchmark(raw).filter(row => row.partition === partition).map((row,i) => ({
+  return (quoteOnly==="quotes-typed-v1"?parseTypedSemanticBenchmark(raw):parseSemanticBenchmark(raw)).filter(row => row.partition === partition).map((row,i) => ({
     id:row.id,request:semanticRequest({sessionId:"benchmark-session",turnId:"case-"+(i+1),text:row.original.text},subscriptionPropositionFormat(quoteOnly)),
   }));
 }
@@ -221,7 +222,7 @@ async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof plan
       if(diagnostic!==undefined) {
         const expected=diagnostic==="accepted"?"proposal_only":
           diagnostic==="model_abstained"?"model_abstained":"invalid_response";
-        if((manifest.protocol!=="propositions"&&manifest.protocol!=="propositions-quote-v1"&&manifest.protocol!=="propositions-quote-v2")||sanitized.state!==expected)
+        if((manifest.protocol!=="propositions"&&manifest.protocol!=="propositions-quote-v1"&&manifest.protocol!=="propositions-quote-v2"&&manifest.protocol!=="propositions-typed-quote-v1")||sanitized.state!==expected||(diagnostic==="label_kind"&&manifest.protocol!=="propositions-typed-quote-v1"))
           throw new Error("inconsistent_proposition_diagnostic");
       }
     }
@@ -272,7 +273,16 @@ export async function runApprovedCanonicalBenchmark(input: RunInput<CanonicalCon
   return execute(input,canonicalPlan(input.manifestRaw,input.goldRaw),sanitizeCanonical,scoreCanonicalBenchmark);
 }
 export async function runApprovedSubscriptionPropositionRun(input:RunInput<SemanticRequest>,quoteOnly:SubscriptionPropositionMode=false) {
+  if(quoteOnly==="quotes-typed-v1")throw Error("explicit_typed_runner_required");
   return execute(input,plan(input.manifestRaw,input.goldRaw,true,quoteOnly),sanitizeProposition,scoreSemanticBenchmark);
+}
+export async function runApprovedSubscriptionTypedPropositionRun(input:RunInput<SemanticRequest>) {
+  return execute(input,plan(input.manifestRaw,input.goldRaw,true,"quotes-typed-v1"),(req,raw)=>{
+    const checked=inspectTypedSemanticProposal(req,raw,"normalized");
+    return checked.review.status==="proposal_only"?{response:checked.review.result,state:"proposal_only"}:
+      checked.diagnostic==="model_abstained"?{response:{version:1,sourceHash:req.source.hash,outcome:"abstain",propositions:[]},state:"model_abstained"}:
+      {response:{},state:"invalid_response"};
+  },scoreTypedSemanticBenchmark);
 }
 export async function runApprovedSubscriptionCanonicalRun(input:RunInput<CanonicalContextRequest>) {
   return execute(input,canonicalPlan(input.manifestRaw,input.goldRaw,true),sanitizeCanonical,scoreCanonicalBenchmark);

@@ -47,7 +47,7 @@ export function issueSemanticAutoPermit(input: {
   const hash = createHash("sha256").update(original.text).digest("hex");
   const expectedPlan = (plan: SemanticCapturePlan): boolean => {
     const entry = plan.entries[0];
-    return plan.outcome === "proposed" && plan.entries.length === 1
+    return plan.typedReviewProjectId === undefined && plan.outcome === "proposed" && plan.entries.length === 1
       && plan.sourceSessionId === original.sessionId
       && plan.sourceTurnId === original.turnId
       && plan.sourceSha256 === hash

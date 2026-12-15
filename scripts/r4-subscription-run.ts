@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { commandJsonAdapter } from "../src/semantic-assessment-command";
 import { describeCanonicalBenchmarkRun,describeSubscriptionPropositionRun,prepareSubscriptionCanonicalRun,
-  prepareSubscriptionPropositionRun,runApprovedSubscriptionCanonicalRun,runApprovedSubscriptionPropositionRun,
+  prepareSubscriptionPropositionRun,runApprovedSubscriptionCanonicalRun,runApprovedSubscriptionPropositionRun,runApprovedSubscriptionTypedPropositionRun,
   type BenchmarkRunContext } from "../src/semantic-benchmark-run";
 import type { CanonicalContextRequest } from "../src/semantic-canonical-context";
 import type { SemanticRequest } from "../src/semantic-assessment";
@@ -16,9 +16,9 @@ function read(path:string,limit:number) {
 }
 try {
   const [action,protocol,first,second,approval]=process.argv.slice(2);
-  if(protocol!=="propositions"&&protocol!=="canonical-relations-v1"&&protocol!=="propositions-quote-v1"&&protocol!=="propositions-quote-v2")throw Error("invalid_protocol");
+  if(protocol!=="propositions"&&protocol!=="canonical-relations-v1"&&protocol!=="propositions-quote-v1"&&protocol!=="propositions-quote-v2"&&protocol!=="propositions-typed-quote-v1")throw Error("invalid_protocol");
   const canonical=protocol==="canonical-relations-v1";
-  const quoteOnly:SubscriptionPropositionMode=protocol==="propositions-quote-v2"?"quotes-v2":protocol==="propositions-quote-v1";
+  const quoteOnly:SubscriptionPropositionMode=protocol==="propositions-typed-quote-v1"?"quotes-typed-v1":protocol==="propositions-quote-v2"?"quotes-v2":protocol==="propositions-quote-v1";
   if(!first||!second)throw Error("invalid_arguments");
   if(action==="describe") {
     if(process.argv.length!==6||(second!=="development"&&second!=="holdout"))throw Error("invalid_arguments");
@@ -39,13 +39,14 @@ try {
         subscriptionCredentials(manifest.authFile);
         const home=join(directory,"home"),tmp=join(directory,"tmp");
         mkdirSync(home,{mode:0o700});mkdirSync(tmp,{mode:0o700});
-        return commandJsonAdapter<R>(process.execPath,[worker,"--subscription",...(canonical?["--canonical"]:quoteOnly==="quotes-v2"?["--quote-v2"]:quoteOnly?["--quote"]:[])],60_000,
+        return commandJsonAdapter<R>(process.execPath,[worker,"--subscription",...(canonical?["--canonical"]:quoteOnly==="quotes-typed-v1"?["--typed-quote-v1"]:quoteOnly==="quotes-v2"?["--quote-v2"]:quoteOnly?["--quote"]:[])],60_000,
           {PATH:"/usr/bin:/bin",HOME:home,TMPDIR:tmp,PI_R4_PI_PROVIDER:manifest.provider,
            PI_R4_PI_MODEL:manifest.model,PI_R4_SUBSCRIPTION_AUTH_FILE:manifest.authFile},directory);
       };
       const input={manifestRaw,goldRaw,approvedFingerprint:approval};
       const report=canonical
         ?await runApprovedSubscriptionCanonicalRun({...input,createAdapter:factory<CanonicalContextRequest>})
+        :quoteOnly==="quotes-typed-v1"?await runApprovedSubscriptionTypedPropositionRun({...input,createAdapter:factory<SemanticRequest>})
         :await runApprovedSubscriptionPropositionRun({...input,createAdapter:factory<SemanticRequest>},quoteOnly);
       process.stdout.write(JSON.stringify(report,null,2)+"\n");
       if(!report.complete)process.exitCode=2;

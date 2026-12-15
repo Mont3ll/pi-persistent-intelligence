@@ -18,16 +18,17 @@ type Operation={signal?:AbortSignal};
 /** Preserve the existing boolean API (false=offsets, true=quote v1).
  * The new semantic instruction experiment has an explicit third mode.
  * Never treat an arbitrary truthy value as an approved protocol. */
-export type SubscriptionPropositionMode = boolean | "quotes-v2";
+export type SubscriptionPropositionMode = boolean | "quotes-v2" | "quotes-typed-v1";
 export function subscriptionPropositionFormat(mode:SubscriptionPropositionMode):SemanticRequestFormat {
   if(mode===false)return "offsets";
   if(mode===true)return "quotes";
   if(mode==="quotes-v2")return "quotes-v2";
+  if(mode==="quotes-typed-v1")return "quotes-typed-v1";
   throw error();
 }
 export function subscriptionPropositionProtocol(mode:SubscriptionPropositionMode) {
   const format=subscriptionPropositionFormat(mode);
-  return format==="offsets"?"propositions" as const:format==="quotes"?"propositions-quote-v1" as const:"propositions-quote-v2" as const;
+  return format==="offsets"?"propositions" as const:format==="quotes"?"propositions-quote-v1" as const:format==="quotes-v2"?"propositions-quote-v2" as const:"propositions-typed-quote-v1" as const;
 }
 /** Strict benchmark-only proposition envelope. The source and instructions
  * must be exactly those produced by the explicitly selected constructor. */
