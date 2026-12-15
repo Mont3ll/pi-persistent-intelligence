@@ -57,10 +57,17 @@ function applyDecision(root: string, op: PatchOp, generatedBy: MemoryPatch["gene
     }
   }
   const existingFact = op.target_id ? byId.get(op.target_id) : undefined;
+  // No typed fact reclassification or replacement contract exists yet.
+  // Leave the existing fact intact; normal contest/deprecate/delete remains.
+  if (existingFact && hasSemanticFactRecordLineage(existingFact)
+    && (op.op === "supersede" || op.op === "add_exception")) {
+    return reject("capture_policy_hold", "Semantic fact replacement and directive-style exceptions require a separate governed contract.");
+  }
   if (existingFact && hasSemanticFactRecordLineage(existingFact)
     && (op.op === "update" || op.op === "update_stability" || op.op === "flag_for_review" || op.op === "decay")) {
     const protectedFields = ["id","layer","scope","statement","evidence","tags","memory_kind","ruleType",
-      "authority_plane","policy_ratification","normalized_key","resource_id","profile_id","thread_id"] as const;
+      "authority_plane","policy_ratification","normalized_key","resource_id","profile_id","thread_id",
+      "applies_when","does_not_apply_when","known_exceptions","supersedes","superseded_by"] as const;
     if (protectedFields.some(key => Object.hasOwn(op.updates ?? {}, key)
       && JSON.stringify(op.updates?.[key]) !== JSON.stringify(existingFact[key]))) {
       return reject("capture_policy_hold", "Semantic fact identity and non-directive provenance are immutable under field updates.");

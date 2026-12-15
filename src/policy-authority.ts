@@ -36,6 +36,7 @@ function isPolicyRatification(value: unknown): value is PolicyRatification {
 }
 
 export function hasValidPolicyRatification(record: MemoryRecord): boolean {
+  if (hasSemanticFactRecordLineage(record)) return false;
   if (record.authority_plane !== "policy") return false;
   const ratification = record.policy_ratification as unknown;
   if (!isPolicyRatification(ratification)) return false;

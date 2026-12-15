@@ -1,4 +1,6 @@
 export type SecretFindingKind =
+  | "stripe_secret_key"
+  | "credential_assignment"
   | "openai_api_key"
   | "github_token"
   | "aws_access_key"
@@ -54,6 +56,11 @@ const PATTERNS: PatternDef[] = [
   { kind: "ssh_private_key", confidence: "high", priority: 100, pattern: new RegExp("-----" + OPENSSH_BEGIN + "-----[\\s\\S]*?-----" + OPENSSH_END + "-----", "g") },
   { kind: "private_key_pem", confidence: "high", priority: 95, pattern: new RegExp("-----" + PEM_BEGIN + "-----[\\s\\S]*?-----" + PEM_END + "-----", "g") },
   { kind: "openai_api_key", confidence: "high", priority: 90, pattern: /\bsk-(?:proj|live|test)?-[A-Za-z0-9_-]{32,}\b/g },
+  { kind: "stripe_secret_key", confidence: "high", priority: 90, pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
+  // Explicit literal assignments in ordinary prose, not merely discussion of
+  // credentials. Quoted literals or mixed-character unquoted values are
+  // conservatively treated as sensitive; this is not exhaustive detection.
+  { kind: "credential_assignment", confidence: "high", priority: 85, pattern: /\b(?:password|passphrase|api[ _-]?key|access[ _-]?token|secret[ _-]?key|client[ _-]?secret)\s*(?:\bis\b|[:=])\s*(?:"[^"\r\n]{1,256}"|'[^'\r\n]{1,256}'|(?=[^\s,;]{8,256}(?:\s|[,;]|$))(?=[^\s,;]*[0-9!@#$%^&*+=])[A-Za-z0-9!@#$%^&*_.\-+=/]{8,256})/gi },
   { kind: "github_token", confidence: "high", priority: 90, pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{30,}\b/g },
   { kind: "aws_access_key", confidence: "high", priority: 90, pattern: new RegExp("\\b(?:" + "AK" + "IA|AS" + "IA)[A-Z0-9]{16}\\b", "g") },
   { kind: "bearer_token", confidence: "high", priority: 80, pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{32,}\b/g },

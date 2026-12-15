@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../../src/config";
@@ -12,13 +12,16 @@ import { materializeSemanticCaptureCandidates } from "../../src/semantic-capture
 import { listCandidates, replaceCandidates } from "../../src/inbox";
 import { readEvidenceRecords } from "../../src/evidence";
 import { readCanonicalGeneration } from "../../src/governance-generation";
-import { loadActiveRecords } from "../../src/store";
+import { loadActiveRecords, slugifyProject } from "../../src/store";
+import { isTombstonedRecord } from "../../src/tombstones";
+import { renderMemoryMarkdown } from "../../src/render";
+import { promoteSemanticTurnAutomatically } from "../../src/semantic-auto-promote";
 import { curateInbox } from "../../src/curator";
 import { applyPatch } from "../../src/patch";
 import { verifyCandidateTranscriptSource } from "../../src/transcript-proof";
 import { semanticAutoCurrentStateAllowsNewAdd } from "../../src/semantic-auto-current-state";
 import { extractHardRules } from "../../src/rules";
-import { hasDirectiveAuthority } from "../../src/policy-authority";
+import { hasDirectiveAuthority, hasValidPolicyRatification } from "../../src/policy-authority";
 import { isAutoApplyEligibleCandidate } from "../../src/trust";
 import { buildRetrievalContext } from "../../src/retriever";
 import type { MemoryPatch, MemoryRecord } from "../../src/types";
@@ -74,6 +77,8 @@ describe("R4 explicitly classified factual review",()=>{
     confidence:1,policy_ratification:{method:"manual_review",ratified_at:now,evidence_refs:[e.id]}};
    for(const mode of ["compatibility","strict"] as const){
     expect(hasDirectiveAuthority(forged,mode)).toBe(false);expect(extractHardRules([forged],mode)).toHaveLength(0);
+    expect(hasValidPolicyRatification(forged)).toBe(false);
+    expect(renderMemoryMarkdown([forged])).toContain("Fact (context only; not directive policy)");
    }
    const upgrade:MemoryPatch={...patch,patch_id:patch.patch_id+"_upgrade",generated_by:"manual",mode:"supervised",ops:[
     {op_id:"upgrade",op:"update",target_id:record.id,updates:{memory_kind:"instruction",ruleType:"convention",authority_plane:"policy"},risk:"low",default_selected:true}
@@ -134,4 +139,74 @@ describe("R4 explicitly classified factual review",()=>{
    }finally{f.close();}
   });
  }
+});
+
+describe("R4 factual privacy and lifecycle correction",()=>{
+ const syntheticCredential = ["sk","test","FixtureOnly"+"0123456789".repeat(3)].join("_");
+ test("full-turn credential hold before semantic dispatch and either materializer",async()=>{
+  const f=setup(fact+" The password is "+syntheticCredential+".");try{
+   let calls=0;
+   const result=await promoteSemanticTurnAutomatically({root:f.root,original:f.original,projectId:f.projectId,now,
+    trustedTranscriptOptions:f.trustedTranscriptOptions,adapter:{assess:async req=>{
+     calls++;return {version:1,sourceHash:req.source.hash,outcome:"proposed",propositions:[f.p]};
+    }}});
+   expect(calls).toBe(0);expect(result.applied_ops).toBe(0);
+   expect(f.run().rejected).toBe(1);expect(f.run(f.legacy()).rejected).toBe(1);
+   const p:SemanticProposition={...f.p,start:0,end:f.original.text.length,quote:f.original.text};
+   const plan=planSemanticFactReview(f.original,f.review([p]),f.projectId,[{start:p.start,end:p.end,quote:p.quote,kind:"fact"}]);
+   expect(plan.entries).toHaveLength(1);expect(f.run(plan).rejected).toBe(1);
+   expect(listCandidates(f.root)).toHaveLength(0);expect(readEvidenceRecords(f.root)).toHaveLength(0);
+   expect(loadActiveRecords(f.root)).toHaveLength(0);expect(readCanonicalGeneration(f.root)).toBe(0);
+  }finally{f.close();}
+ });
+ test("credential-policy prose still accrues and can be proven",()=>{
+  const f=setup(fact+" Store passwords in the approved secret manager.");try{
+   expect(f.run().created).toBe(1);
+   expect(verifyCandidateTranscriptSource(listCandidates(f.root)[0]!,readEvidenceRecords(f.root)[0]!,f.trustedTranscriptOptions).verified).toBe(true);
+  }finally{f.close();}
+ });
+ for(const deletion_mode of ["audit_preserving","privacy_purge"] as const){
+  test("real deletion preserves tombstone and prevents typed/untyped replay: "+deletion_mode,async()=>{
+   const f=setup();try{
+    f.run();const patch=f.proposal(),op=patch.ops[0]!;
+    const opts={now,selectedOpIds:[op.op_id],trustedTranscriptOptions:f.trustedTranscriptOptions};
+    expect(applyPatch(f.root,patch,opts).applied_ops).toEqual([op.op_id]);
+    const record=loadActiveRecords(f.root)[0]!,paths=ensureMemoryDirs(f.root);
+    const projection=join(paths.rendered.projects,slugifyProject(f.projectId)+".md");
+    expect(readFileSync(projection,"utf8")).toContain(fact);
+    const deletion:MemoryPatch={...patch,patch_id:patch.patch_id+"_"+deletion_mode,generated_by:"manual",mode:"supervised",
+     ops:[{op_id:"remove",op:"delete",target_id:record.id,deletion_mode,deletion_reason:"user_requested",risk:"high",default_selected:false}],
+     status:"proposed",applied_at:null,applied_ops:[],skipped_ops:[]};
+    expect(applyPatch(f.root,deletion,{now,selectedOpIds:["remove"]}).applied_ops).toEqual(["remove"]);
+    expect(isTombstonedRecord(f.root,record.id)).toBe(true);
+    expect(readCanonicalGeneration(f.root)).toBe(2);
+    expect(f.run().created).toBe(0);expect(f.run(f.legacy()).created).toBe(0);
+    expect(loadActiveRecords(f.root)).toHaveLength(0);
+    if(deletion_mode==="privacy_purge"){
+     expect(readEvidenceRecords(f.root)[0]?.redaction_status).toBe("deleted");
+     expect(JSON.stringify(listCandidates(f.root))).not.toContain(fact);
+     expect(JSON.stringify(readEvidenceRecords(f.root))).not.toContain(fact);
+     expect(JSON.stringify(applyPatch(f.root,patch,opts))).not.toContain(fact);
+     expect(existsSync(projection)).toBe(false);
+    }else if(existsSync(projection))expect(readFileSync(projection,"utf8")).not.toContain(fact);
+    expect(readFileSync(paths.rendered.memory,"utf8")).not.toContain(fact);
+    const recall=await buildRetrievalContext(f.root,{cwd:f.project,prompt:"What pressure unit does the sensor report?",today:"2026-12-16",useQmd:false});
+    expect(recall.markdown).not.toContain(fact);expect(readCanonicalGeneration(f.root)).toBe(2);
+   }finally{f.close();}
+  });
+ }
+ test("fact-targeted supersession and directive exceptions remain held",()=>{
+  const f=setup();try{
+   f.run();const patch=f.proposal(),op=patch.ops[0]!;
+   applyPatch(f.root,patch,{now,selectedOpIds:[op.op_id],trustedTranscriptOptions:f.trustedTranscriptOptions});
+   const record=loadActiveRecords(f.root)[0]!;
+   const replacement:MemoryRecord={...record,id:"mem_replacement",tags:["convention"],evidence:[],memory_kind:"instruction",ruleType:"convention",authority_plane:"policy"};
+   const changes:MemoryPatch={...patch,patch_id:patch.patch_id+"_lifecycle",generated_by:"manual",mode:"supervised",
+    ops:[{op_id:"replace",op:"supersede",target_id:record.id,to_record:replacement,risk:"high",default_selected:false},
+     {op_id:"exception",op:"add_exception",target_id:record.id,updates:{known_exceptions:["Synthetic exception"]},risk:"high",default_selected:false}],
+    status:"proposed",applied_at:null,applied_ops:[],skipped_ops:[]};
+   expect(applyPatch(f.root,changes,{now,selectedOpIds:["replace","exception"]}).applied_ops).toHaveLength(0);
+   expect(loadActiveRecords(f.root)).toEqual([record]);expect(readCanonicalGeneration(f.root)).toBe(1);
+  }finally{f.close();}
+ });
 });

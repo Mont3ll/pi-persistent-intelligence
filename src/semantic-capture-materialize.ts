@@ -7,6 +7,7 @@ import { listCandidates } from "./inbox";
 import { scoreMemoryWorth } from "./memory-worth";
 import { scanSecrets, shouldBlockPersistence } from "./secret-scanner";
 import { buildCandidateTrustMetadata } from "./trust";
+import { isTombstonedRecord } from "./tombstones";
 import type { OriginalTurn } from "./semantic-assessment";
 import { SEMANTIC_PROJECT_CAPTURE_CLASSIFICATION, SEMANTIC_GLOBAL_CAPTURE_CLASSIFICATION, isGlobalSemanticReviewCandidate, isMixedSemanticReviewCandidate, type SemanticCapturePlan } from "./semantic-capture-plan";
 import type { CaptureCandidate } from "./types";
@@ -76,6 +77,11 @@ export function materializeSemanticCaptureCandidates(
       fullHash, entry.start, entry.end, verifiedProjectId);
     const id = globalReview ? globalId : projectId;
     const otherId = globalReview ? projectId : globalId;
+    if (isTombstonedRecord(root, id.replace(/^cap_/, "mem_"))
+      || isTombstonedRecord(root, otherId.replace(/^cap_/, "mem_"))) {
+      result.rejected++;
+      continue;
+    }
     const factId = semanticFactEvidenceId(id, fullHash, entry.start, entry.end);
     const conflictingKind = factReview
       ? evidenceRows.some(ev => ev.id === semanticEvidenceId(id, fullHash, entry.start, entry.end)

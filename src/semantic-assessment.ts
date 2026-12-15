@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { scanSecrets, shouldBlockPersistence } from "./secret-scanner";
 
 /**
  * Advisory semantic evidence. A well-formed result is NOT memory authorization.
@@ -284,7 +285,10 @@ export function inspectQuoteSemanticProposal(req:SemanticRequest,raw:unknown):Re
 /** Adapters may be Pi agents, LLMs or future Jev/Laya-style decision models. */
 export async function proposeSemanticReview(turn: OriginalTurn, adapter: SemanticAdapter): Promise<SemanticReview> {
   let req: SemanticRequest;
-  try { req = semanticRequest(turn); }
+  try {
+    if (shouldBlockPersistence(scanSecrets(turn.text))) return abstain("sensitive_source");
+    req = semanticRequest(turn);
+  }
   catch { return abstain("invalid_source"); }
   try { return validateSemanticProposal(req, await adapter.assess(req)); }
   catch { return abstain("assessor_unavailable"); }
