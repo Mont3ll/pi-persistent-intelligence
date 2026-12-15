@@ -178,6 +178,31 @@ describe("R4 opt-in semantic auto L2 guarded end-to-end (isolated stores)", () =
     });
   }
 
+  test("a full-turn first assessment followed by mixed assessment retains review evidence and never writes",async()=>{
+    const sibling="For this project, always keep schema migrations reversible.";
+    const source={...original,text:instruction+" "+sibling};
+    const f=fixture(true,source);
+    try {
+      const req=semanticRequest(source), raw={...assessed(),sourceHash:req.source.hash};
+      const whole={...raw.propositions[0]!,end:source.text.length,quote:source.text};
+      const split=[raw.propositions[0]!,{...raw.propositions[0]!,start:instruction.length+1,end:source.text.length,quote:sibling}];
+      const a=adapterFor((_req,n)=>({...raw,propositions:n===1?[whole]:split}));
+      const options={root:f.root,projectId:f.projectId,original:source,now,
+        trustedTranscriptOptions:{trustedSessionDirs:[f.sessions]},adapter:a.adapter};
+      const result=await promoteSemanticTurnAutomatically(options);
+      expect(a.calls()).toBe(2);
+      expect(result.reason).toBe("fresh_semantic_review_disagreed");
+      expect(result.applied_ops).toBe(0);
+      expect(listCandidates(f.root).map(c=>c.text)).toEqual([source.text,instruction,sibling]);
+      expect(readEvidenceRecords(f.root).filter(e=>e.id.startsWith("ev_sem_review_"))).toHaveLength(2);
+      expect(readCanonicalGeneration(f.root)).toBe(0);
+      expect(loadActiveRecords(f.root)).toHaveLength(0);
+      const replay=adapterFor(()=>({...raw,propositions:[whole]}));
+      expect((await promoteSemanticTurnAutomatically({...options,adapter:replay.adapter})).applied_ops).toBe(0);
+      expect(replay.calls()).toBe(1);
+    } finally {rmSync(f.tmp,{recursive:true,force:true});}
+  });
+
   test("prior partial evidence blocks later full-turn singleton reinterpretation",async()=>{
     const source={...original,text:instruction+" For today, skip the optional visual check."};
     const f=fixture(true,source);
