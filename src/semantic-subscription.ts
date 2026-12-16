@@ -153,7 +153,8 @@ function validSubscriptionWire(body:unknown,requestText:string,systemText:string
 export function installSubscriptionFetchGuard(credentials:ReturnType<typeof subscriptionCredentials>,requestText:string,systemText:string) {
   const original=globalThis.fetch;
   let attempts=0,denied=false;
-  const reject=()=>{denied=true;throw error();};
+  let failure:"guard_rejected"|"fetch_failed"|undefined;
+  const reject=()=>{denied=true;failure="guard_rejected";throw error();};
   const dispatch=async(input:RequestInfo|URL,init?:RequestInit)=>{
     if(attempts!==0||denied)return reject();
     const request=new Request(input,init);
@@ -177,10 +178,10 @@ export function installSubscriptionFetchGuard(credentials:ReturnType<typeof subs
     return original(forwarded,{redirect:"error"});
   };
   const guarded=async(input:RequestInfo|URL,init?:RequestInit)=>{
-    try{return await dispatch(input,init);}catch{denied=true;throw error();}
+    try{return await dispatch(input,init);}catch{denied=true;failure??=attempts===0?"guard_rejected":"fetch_failed";throw error();}
   };
   globalThis.fetch=guarded as typeof fetch;
-  return {attempts:()=>attempts,assertComplete:()=>{if(attempts!==1||denied)throw error();},
+  return {attempts:()=>attempts,failure:()=>failure,assertComplete:()=>{if(attempts!==1||denied)throw error();},
     restore:()=>{globalThis.fetch=original;}};
 }
 const token=(v:unknown):v is number=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0;
