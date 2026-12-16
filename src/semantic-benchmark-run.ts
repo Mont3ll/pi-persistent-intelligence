@@ -10,6 +10,8 @@ import type { CanonicalContextRequest } from "./semantic-canonical-context";
 import { sanitizeCanonicalResponse } from "./semantic-canonical-wire";
 import { SUBSCRIPTION_PROVIDER, SUBSCRIPTION_MODEL, SUBSCRIPTION_ENDPOINT, readSubscriptionResult, parseSubscriptionPropositionRequest, subscriptionPropositionFormat, subscriptionPropositionProtocol, type SubscriptionPropositionMode } from "./semantic-subscription";
 
+import {failureFromError,transportFailure} from "./semantic-transport-diagnostic";
+
 type Partition = "development" | "holdout";
 type Protocol = "propositions" | "propositions-quote-v1" | "propositions-quote-v2" | "propositions-typed-quote-v1" | "canonical-relations-v1";
 type Manifest = Readonly<{
@@ -209,8 +211,10 @@ async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof plan
     let telemetry: ReturnType<typeof readSubscriptionResult>["telemetry"] | undefined;
     let diagnostic:SemanticDiagnostic|undefined;
     let sanitized:Sanitized;
+    let validatingResult=false;
     try {
       raw = await adapter.assess(item.request);
+      validatingResult=true;
       if (manifest.mode === "subscription") {
         const verified = readSubscriptionResult(raw);
         raw = verified.response; telemetry = verified.telemetry; diagnostic=verified.diagnostic;
@@ -226,9 +230,12 @@ async function execute<R,S>(input: RunInput<R>, prepared: ReturnType<typeof plan
           throw new Error("inconsistent_proposition_diagnostic");
       }
     }
-    catch {
+    catch(error) {
       transportFailures++;
-      appendDurable(journal, { attempt: attempted, state: "transport_failed", elapsedMs: Math.max(0, performance.now() - started) });
+      const failure=manifest.mode==="subscription"?
+        (validatingResult?transportFailure("result_invalid",telemetry?"attempted":"unknown"):
+          failureFromError(error)??transportFailure("unknown","unknown")):undefined;
+      appendDurable(journal, { attempt: attempted, state: "transport_failed", ...(failure?{failure}:{}), elapsedMs: Math.max(0, performance.now() - started) });
       break;
     }
     const {response,state} = sanitized;

@@ -1,5 +1,7 @@
 /** Subscription-only synthetic benchmark. Separate from API-key and loopback CLIs. */
-import { mkdirSync,readFileSync,statSync } from "node:fs";
+import { mkdirSync,readFileSync,statSync,mkdtempSync,rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { failureFromError,transportError } from "../src/semantic-transport-diagnostic";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { commandJsonAdapter } from "../src/semantic-assessment-command";
@@ -34,14 +36,30 @@ try {
       if(!approval||approval!==summary.fingerprint)throw Error("approval_mismatch");
       // No ambient auth, preload, API key, custom endpoint or inherited proxy configuration.
       const worker=fileURLToPath(new URL("./r4-pi-semantic-worker.ts",import.meta.url));
+      // Test the actual worker import in a private child, with no OAuth,
+      // no inherited resolution/preload settings and auto-install disabled.
+      // This is before createAdapter/reservation, not a model attempt.
+      const preflight=mkdtempSync(join(tmpdir(),"pi-r4-sdk-preflight-"));
+      try{
+        const home=join(preflight,"home"),tmp=join(preflight,"tmp");
+        mkdirSync(home,{mode:0o700});mkdirSync(tmp,{mode:0o700});
+        const probe=await commandJsonAdapter<null>(process.execPath,["--no-install",worker,"--subscription-preflight"],20_000,
+          {PATH:"/usr/bin:/bin",HOME:home,TMPDIR:tmp},preflight,true).assess(null);
+        if(!probe||typeof probe!=="object"||JSON.stringify(probe)!==JSON.stringify({sdk:"available"}))
+          throw transportError("sdk_incompatible","not_attempted");
+      }finally{rmSync(preflight,{recursive:true,force:true});}
+      // The manifest has already been fully validated by prepare. Check the
+      // owner-selected credential before reservation too; recheck in child.
+      try{subscriptionCredentials(JSON.parse(manifestRaw).authFile);}
+      catch{throw transportError("credential_unavailable","not_attempted");}
       const factory=<R>({manifest,directory}:BenchmarkRunContext)=>{
         if(manifest.mode!=="subscription"||!manifest.authFile)throw Error("invalid_subscription_manifest");
         subscriptionCredentials(manifest.authFile);
         const home=join(directory,"home"),tmp=join(directory,"tmp");
         mkdirSync(home,{mode:0o700});mkdirSync(tmp,{mode:0o700});
-        return commandJsonAdapter<R>(process.execPath,[worker,"--subscription",...(canonical?["--canonical"]:quoteOnly==="quotes-typed-v1"?["--typed-quote-v1"]:quoteOnly==="quotes-v2"?["--quote-v2"]:quoteOnly?["--quote"]:[])],60_000,
+        return commandJsonAdapter<R>(process.execPath,["--no-install",worker,"--subscription",...(canonical?["--canonical"]:quoteOnly==="quotes-typed-v1"?["--typed-quote-v1"]:quoteOnly==="quotes-v2"?["--quote-v2"]:quoteOnly?["--quote"]:[])],60_000,
           {PATH:"/usr/bin:/bin",HOME:home,TMPDIR:tmp,PI_R4_PI_PROVIDER:manifest.provider,
-           PI_R4_PI_MODEL:manifest.model,PI_R4_SUBSCRIPTION_AUTH_FILE:manifest.authFile},directory);
+           PI_R4_PI_MODEL:manifest.model,PI_R4_SUBSCRIPTION_AUTH_FILE:manifest.authFile},directory,true);
       };
       const input={manifestRaw,goldRaw,approvedFingerprint:approval};
       const report=canonical
@@ -52,4 +70,4 @@ try {
       if(!report.complete)process.exitCode=2;
     }
   }
-}catch{process.stderr.write("subscription_benchmark_run_failed\n");process.exitCode=1;}
+}catch(error){const failure=failureFromError(error);process.stderr.write(failure?JSON.stringify(failure)+"\n":"subscription_benchmark_run_failed\n");process.exitCode=1;}
