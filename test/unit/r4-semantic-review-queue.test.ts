@@ -11,7 +11,7 @@ import {readEvidenceRecords} from "../../src/evidence";
 import {loadActiveRecords} from "../../src/store";
 import {readCanonicalGeneration} from "../../src/governance-generation";
 import {curateInbox} from "../../src/curator";
-import type {SemanticRequest,OriginalTurn,SemanticAdapter} from "../../src/semantic-assessment";
+import {semanticRequest,type SemanticRequest,type OriginalTurn,type SemanticAdapter} from "../../src/semantic-assessment";
 const now=()=> "2026-12-17T04:00:00.000Z";
 const fact="The lapis sensor reports measurements in pascals.";
 const instruction="For this project, always run the lapis integrity audit.";
@@ -124,5 +124,54 @@ test("synthetic context and non-secret fixture matching credential-assignment sc
   expect(f.enqueue(f.turn("a","<skill name=\"fixture\">Synthetic guidance.</skill>"))).toBe("held");
   expect(f.enqueue(f.turn("b","password: 'fixture only'"))).toBe("held");
   expect(typedReviewStatus(f.root).reserved).toBe(0);expect(typedReviewStatus(f.root).jobs).toHaveLength(0);
+ }finally{f.close();}
+});
+
+function oversizedTurn(f:ReturnType<typeof fixture>,id:string){
+ const t=f.turn(id,"測定値。".repeat(3500));
+ expect(t.text.length).toBeLessThan(32000);
+ expect(Buffer.byteLength(JSON.stringify(semanticRequest(t,"quotes-typed-v1")))).toBeGreaterThan(36000);
+ return t;
+}
+test("oversized request alone reports held, never awaiting source or dispatch",async()=>{
+ const f=fixture();try{
+  const a=oversizedTurn(f,"oversized");f.transcript([a]);
+  const generation=readCanonicalGeneration(f.root);
+  expect(f.enqueue(a)).toBe("queued");
+  expect(await drainTypedReview(f.opts())).toBe("held");
+  expect(typedReviewStatus(f.root).jobs).toEqual([expect.objectContaining({state:"held",reason:"request_too_large",attempts:0})]);
+  expect(f.calls()).toBe(0);expect(typedReviewStatus(f.root).reserved).toBe(0);
+  expect(listCandidates(f.root)).toHaveLength(0);expect(readCanonicalGeneration(f.root)).toBe(generation);
+  expect(await drainTypedReview(f.opts())).toBe("idle");
+ }finally{f.close();}
+});
+test("bounded batch distinguishes mixed terminal holds and genuinely unavailable sources",async()=>{
+ const f=fixture();try{
+  const a=oversizedTurn(f,"oversized"),b=f.turn("missing",fact);
+  f.transcript([a]);expect(f.enqueue(a)).toBe("queued");expect(f.enqueue(b)).toBe("queued");
+  expect(await drainTypedReview(f.opts())).toBe("held_and_awaiting_source");
+  const status=typedReviewStatus(f.root);
+  expect(status.jobs).toEqual([
+   expect.objectContaining({state:"pending",reason:"awaiting_source",attempts:0}),
+   expect.objectContaining({state:"held",reason:"request_too_large",attempts:0})
+  ]);
+  expect(status.reserved).toBe(0);expect(f.calls()).toBe(0);
+  expect(await drainTypedReview(f.opts())).toBe("awaiting_source");
+  f.transcript([a,b]);expect(await drainTypedReview(f.opts())).toBe("complete");
+  expect(f.calls()).toBe(1);expect(typedReviewStatus(f.root).reserved).toBe(1);
+  expect(listCandidates(f.root).map(c=>c.text)).toEqual([fact]);
+  expect(await drainTypedReview(f.opts())).toBe("idle");
+ }finally{f.close();}
+});
+test("multiple oversized jobs in the same bounded scan report held",async()=>{
+ const f=fixture();try{
+  const a=oversizedTurn(f,"a"),b=oversizedTurn(f,"b");
+  f.transcript([a,b]);expect(f.enqueue(a)).toBe("queued");expect(f.enqueue(b)).toBe("queued");
+  expect(await drainTypedReview(f.opts())).toBe("held");
+  const status=typedReviewStatus(f.root);
+  expect(status.jobs).toHaveLength(2);
+  expect(status.jobs.every(j=>(j as {state:string;reason:string}).state==="held"&&(j as {reason:string}).reason==="request_too_large")).toBe(true);
+  expect(status.reserved).toBe(0);expect(f.calls()).toBe(0);
+  expect(await drainTypedReview(f.opts())).toBe("idle");
  }finally{f.close();}
 });

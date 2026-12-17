@@ -181,5 +181,17 @@ export async function drainTypedReview(options:DrainOptions):Promise<string>{
    finish("failed","processing_failed_reconcile");return "failed";
   }
  }
- return pending.length?"awaiting_source":"idle";
+ // The initial snapshot may now contain only terminal holds, or jobs
+ // changed by another drain/owner. Report the resulting states of this
+ // bounded batch, not the original count or the entire store backlog.
+ const scanned=withDb(root,db=>rows(db,
+  "SELECT * FROM jobs WHERE projectId=? AND id IN ("+pending.map(()=>"?").join(",")+")",
+  projectId,...pending.map(job=>job.id)),false)??[];
+ const held=scanned.some(job=>job.state==="held");
+ const awaiting=scanned.some(job=>job.state==="pending"&&job.reason==="awaiting_source");
+ if(held&&awaiting)return "held_and_awaiting_source";
+ if(held)return "held";
+ if(awaiting)return "awaiting_source";
+ if(scanned.some(job=>job.state==="started"||job.state==="pending"))return "busy_or_budget";
+ return "idle";
 }
