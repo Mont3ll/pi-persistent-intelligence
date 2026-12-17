@@ -1,0 +1,128 @@
+import {expect,test} from "bun:test";
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync,readFileSync,existsSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {defaultConfig} from "../../src/config";
+import {ensureMemoryDirs} from "../../src/paths";
+import {resolveProjectIdentity} from "../../src/profile";
+import {enqueueTypedReview,drainTypedReview,typedReviewStatus,discardPendingTypedReview,acknowledgeInterruptedTypedReview} from "../../src/semantic-review-queue";
+import {listCandidates} from "../../src/inbox";
+import {readEvidenceRecords} from "../../src/evidence";
+import {loadActiveRecords} from "../../src/store";
+import {readCanonicalGeneration} from "../../src/governance-generation";
+import {curateInbox} from "../../src/curator";
+import type {SemanticRequest,OriginalTurn,SemanticAdapter} from "../../src/semantic-assessment";
+const now=()=> "2026-12-17T04:00:00.000Z";
+const fact="The lapis sensor reports measurements in pascals.";
+const instruction="For this project, always run the lapis integrity audit.";
+const task="For this pass, sort the blue files.";
+const proposal=(req:SemanticRequest)=>({version:1,sourceHash:req.source.hash,outcome:"proposed",propositions:[
+ ...(req.source.text.includes(fact)?[{quote:fact,kind:"fact",disposition:"durable",endorsement:"direct_user",duration:"standing",scope:"project"}]:[]),
+ ...(req.source.text.includes(instruction)?[{quote:instruction,kind:"instruction",disposition:"durable",endorsement:"direct_user",duration:"standing",scope:"project"}]:[]),
+ ...(req.source.text.includes(task)?[{quote:task,kind:"task",disposition:"temporary",endorsement:"direct_user",duration:"bounded",scope:"session"}]:[])
+]});
+function fixture(budget=3){
+ const tmp=mkdtempSync(join(tmpdir(),"pi-typed-queue-")),root=join(tmp,"store"),cwd=join(tmp,"project"),sessions=join(tmp,"sessions");
+ mkdirSync(cwd);mkdirSync(sessions);
+ const paths=ensureMemoryDirs(root),projectId=resolveProjectIdentity(cwd).project_id;
+ const config=(mode:"off"|"queued-typed"="queued-typed",max=budget,auto:"off"|"guarded-project"="off")=>writeFileSync(paths.config,JSON.stringify({...defaultConfig,capture:{...defaultConfig.capture,semanticReview:mode,semanticReviewMaxAttempts:max},curator:{...defaultConfig.curator,semanticAuto:auto}}));
+ config();
+ let calls=0,approved=true;
+ const opts=(adapter?:SemanticAdapter)=>({root,projectId,now,stillApproved:()=>approved,trustedTranscriptOptions:{trustedSessionDirs:[sessions]},adapter:adapter??{async assess(req:SemanticRequest){calls++;return proposal(req);}}});
+ const turn=(turnId:string,text:string):OriginalTurn=>({sessionId:"queue-session",turnId,text});
+ const transcript=(turns:OriginalTurn[])=>writeFileSync(join(sessions,"session.jsonl"),[JSON.stringify({type:"session",id:"queue-session",cwd}),...turns.map(t=>JSON.stringify({type:"message",id:t.turnId,message:{role:"user",content:[{type:"text",text:t.text}]}})),""].join("\n"));
+ const enqueue=(t:OriginalTurn)=>enqueueTypedReview(root,t,projectId,now());
+ return {root,paths,cwd,projectId,sessions,config,opts,turn,transcript,enqueue,calls:()=>calls,revoke:()=>{approved=false;},close:()=>rmSync(tmp,{recursive:true,force:true})};
+}
+test("pending exact source survives reopen; typed mixed review accrues only review candidates",async()=>{
+ const f=fixture();try{
+  const t=f.turn("a",fact+" "+instruction+" "+task);
+  const generation=readCanonicalGeneration(f.root);
+  expect(f.enqueue(t)).toBe("queued");expect(f.enqueue(t)).toBe("existing");expect(f.enqueue({...t,text:fact})).toBe("held");
+  expect(await drainTypedReview(f.opts())).toBe("awaiting_source");expect(f.calls()).toBe(0);expect(typedReviewStatus(f.root).reserved).toBe(0);
+  const db=join(f.paths.runtime.dir,"semantic-review-v1","queue.sqlite");
+  expect(readFileSync(db).includes(Buffer.from(fact))).toBe(false);
+  f.transcript([t]);expect(await drainTypedReview(f.opts())).toBe("complete");
+  const candidates=listCandidates(f.root);
+  expect(candidates.map(c=>c.text).sort()).toEqual([fact,instruction].sort());
+  expect(candidates.every(c=>c.promotion_eligibility==="review_only")).toBe(true);
+  expect(candidates.find(c=>c.text===fact)?.memory_kind).toBe("fact");
+  expect(candidates.find(c=>c.text===instruction)?.memory_kind).toBe("instruction");
+  expect(readEvidenceRecords(f.root).some(e=>e.notes==="capture_evidence_semantic_review_turn_v1")).toBe(true);
+  expect(curateInbox(f.root,{mode:"auto",now:now(),minEvidenceCount:1}).ops.filter(op=>op.default_selected)).toHaveLength(0);
+  expect(loadActiveRecords(f.root)).toHaveLength(0);expect(readCanonicalGeneration(f.root)).toBe(generation);
+  expect(await drainTypedReview(f.opts())).toBe("idle");expect(f.enqueue(t)).toBe("existing");expect(f.calls()).toBe(1);
+  expect(typedReviewStatus(f.root).reserved).toBe(1);expect(listCandidates(f.root)).toEqual(candidates);
+ }finally{f.close();}
+});
+test("off, conflicting auto mode, missing approval and budget zero do not dispatch",async()=>{
+ const f=fixture();try{
+  const t=f.turn("a",fact);f.transcript([t]);f.config("off");
+  expect(f.enqueue(t)).toBe("held");expect(existsSync(join(f.paths.runtime.dir,"semantic-review-v1"))).toBe(false);
+  f.config("queued-typed",0);expect(f.enqueue(t)).toBe("queued");expect(await drainTypedReview(f.opts())).toBe("disabled");
+  f.config("queued-typed",3,"guarded-project");expect(await drainTypedReview(f.opts())).toBe("disabled");
+  f.config();f.revoke();expect(await drainTypedReview(f.opts())).toBe("disabled");expect(f.calls()).toBe(0);expect(typedReviewStatus(f.root).reserved).toBe(0);
+ }finally{f.close();}
+});
+test("source mutation, duplicate turn identity and cross-project do not reach assessor",async()=>{
+ const f=fixture();try{
+  const t=f.turn("a",fact);f.enqueue(t);f.transcript([{...t,text:instruction}]);expect(await drainTypedReview(f.opts())).toBe("awaiting_source");
+  f.transcript([t,t]);expect(await drainTypedReview(f.opts())).toBe("awaiting_source");
+  f.transcript([t]);expect(await drainTypedReview({...f.opts(),projectId:"other-project"})).toBe("idle");
+  expect(f.calls()).toBe(0);expect(typedReviewStatus(f.root).reserved).toBe(0);
+ }finally{f.close();}
+});
+test("concurrent drains reserve at most one; cumulative budget survives reopen",async()=>{
+ const f=fixture(1);try{
+  const a=f.turn("a",fact),b=f.turn("b",instruction);f.transcript([a,b]);f.enqueue(a);f.enqueue(b);
+  let release:()=>void=()=>{};const gate=new Promise<void>(resolve=>{release=resolve;});let calls=0;
+  const opts=f.opts({async assess(req){calls++;await gate;return proposal(req);}});
+  const first=drainTypedReview(opts);
+  try{
+   expect(typedReviewStatus(f.root).reserved).toBe(1);
+   const started=(typedReviewStatus(f.root).jobs as Array<{id:string;state:string}>).find(j=>j.state==="started")!;
+   expect(acknowledgeInterruptedTypedReview(f.root,started.id)).toBe(false);expect(await drainTypedReview(opts)).toBe("busy_or_budget");
+  }finally{release();}
+  expect(await first).toBe("complete");expect(await drainTypedReview(opts)).toBe("busy_or_budget");expect(calls).toBe(1);
+  expect(typedReviewStatus(f.root).reserved).toBe(1);
+ }finally{f.close();}
+});
+test("assessor failure consumes reservation; no resend or fallback",async()=>{
+ const f=fixture();try{
+  const t=f.turn("a",instruction);f.transcript([t]);f.enqueue(t);let calls=0;
+  const opts=f.opts({async assess(){calls++;throw Error("fixture-only synthetic error");}});
+  expect(await drainTypedReview(opts)).toBe("failed");expect(await drainTypedReview(opts)).toBe("idle");expect(calls).toBe(1);
+  expect(typedReviewStatus(f.root).reserved).toBe(1);expect(JSON.stringify(typedReviewStatus(f.root))).not.toContain("fixture-only synthetic error");
+  expect(listCandidates(f.root)).toHaveLength(0);
+ }finally{f.close();}
+});
+test("recheck source and owner admission after model returns",async()=>{
+ for(const mode of ["changed","revoked","budget"] as const){
+  const f=fixture();try{
+   const t=f.turn("a",fact);f.transcript([t]);f.enqueue(t);
+   const opts=f.opts({async assess(req){
+    if(mode==="changed")f.transcript([{...t,text:instruction}]);
+    if(mode==="revoked")f.revoke();
+    if(mode==="budget")f.config("queued-typed",0);
+    return proposal(req);
+   }});
+   expect(await drainTypedReview(opts)).toBe("held");expect(listCandidates(f.root)).toHaveLength(0);expect(typedReviewStatus(f.root).reserved).toBe(1);
+  }finally{f.close();}
+ }
+});
+test("pending owner discard never sends source; invalid assessment is terminal",async()=>{
+ const f=fixture();try{
+  const a=f.turn("a",fact),b=f.turn("b",instruction);f.transcript([a,b]);f.enqueue(a);
+  const id=(typedReviewStatus(f.root).jobs[0] as {id:string}).id;
+  expect(discardPendingTypedReview(f.root,id)).toBe(true);expect(f.enqueue(a)).toBe("existing");f.enqueue(b);
+  expect(await drainTypedReview(f.opts({async assess(){return {bad:true};}}))).toBe("held");expect(await drainTypedReview(f.opts())).toBe("idle");
+  expect(typedReviewStatus(f.root).reserved).toBe(1);expect(listCandidates(f.root)).toHaveLength(0);
+ }finally{f.close();}
+});
+test("synthetic context and non-secret fixture matching credential-assignment scanner are not queued",()=>{
+ const f=fixture();try{
+  expect(f.enqueue(f.turn("a","<skill name=\"fixture\">Synthetic guidance.</skill>"))).toBe("held");
+  expect(f.enqueue(f.turn("b","password: 'fixture only'"))).toBe("held");
+  expect(typedReviewStatus(f.root).reserved).toBe(0);expect(typedReviewStatus(f.root).jobs).toHaveLength(0);
+ }finally{f.close();}
+});

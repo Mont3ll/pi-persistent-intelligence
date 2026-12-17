@@ -48,6 +48,10 @@ export interface PiMemoryConfig {
     activityRetentionDays: number;
     singletonDirectReview: boolean;
     checkpointEveryTurn: boolean;
+    /** Experimental review-only lifecycle; no automatic promotion. */
+    semanticReview?: "off" | "queued-typed";
+    /** Cumulative reserved assessment attempts for this store, not a provider billing limit. */
+    semanticReviewMaxAttempts?: number;
     implicitConsolidationTurnInterval: number;
   };
   metaConsolidation: {
@@ -87,6 +91,8 @@ export const defaultConfig: PiMemoryConfig = {
     activityRetentionDays: 30,
     singletonDirectReview: true,
     checkpointEveryTurn: true,
+    semanticReview: "off",
+    semanticReviewMaxAttempts: 0,
     implicitConsolidationTurnInterval: 20,
   },
   metaConsolidation: {
@@ -155,6 +161,9 @@ export function loadConfig(root: string): PiMemoryConfig {
     if (!Number.isInteger(merged.capture.activityRetentionCount) || merged.capture.activityRetentionCount < 10 || merged.capture.activityRetentionCount > 10000) merged.capture.activityRetentionCount = defaultConfig.capture.activityRetentionCount;
     if (!Number.isInteger(merged.capture.activityRetentionDays) || merged.capture.activityRetentionDays < 1 || merged.capture.activityRetentionDays > 365) merged.capture.activityRetentionDays = defaultConfig.capture.activityRetentionDays;
     if (!Number.isInteger(merged.capture.implicitConsolidationTurnInterval) || merged.capture.implicitConsolidationTurnInterval < 3 || merged.capture.implicitConsolidationTurnInterval > 200) merged.capture.implicitConsolidationTurnInterval = defaultConfig.capture.implicitConsolidationTurnInterval;
+    if (merged.capture.semanticReview !== "queued-typed") merged.capture.semanticReview = "off";
+    const budget = merged.capture.semanticReviewMaxAttempts;
+    if (typeof budget !== "number" || !Number.isSafeInteger(budget) || budget < 0 || budget > 10000) merged.capture.semanticReviewMaxAttempts = 0;
     return merged;
   } catch {
     return configForStoreDefault(root);
