@@ -441,7 +441,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
         cwd: ctx.cwd ?? state.sessionCwd,
         threadId: (event as { session_id?: string; sessionId?: string }).session_id ?? (event as { sessionId?: string }).sessionId ?? "current-session",
       });
-      const sessionBlock = buildSessionContextBlock(state.sessionStore, todayString());
+      const sessionBlock = buildSessionContextBlock(state.sessionStore, todayString(), ctx.cwd ?? state.sessionCwd);
       const inquiries = selectRelevantInquiries(state.root, {
         profile_id: context.processorTraces.length > 0 ? (context.selectedMemory[0]?.profile_id ?? undefined) : undefined,
         current_message: event.prompt ?? "",

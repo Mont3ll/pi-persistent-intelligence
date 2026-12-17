@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import { writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { SessionStore } from "../../../src/sessions/store";
+import { SessionStore, type SessionRecord } from "../../../src/sessions/store";
+import { buildSessionContextBlock } from "../../../src/session-search";
 import { ensureMemoryDirs } from "../../../src/paths";
 
 let tempDirs: string[] = [];
@@ -118,4 +119,80 @@ describe("SessionStore", () => {
     store.load();
     expect(store.getRecentDecisions(7)).toHaveLength(0);
   });
+});
+
+/** Persist synthetic index rows in an isolated root; no ambient session discovery. */
+function scopedStore(root: string, rows: Array<Partial<SessionRecord> & Pick<SessionRecord, "id">>) {
+  const store = new SessionStore(root);
+  writeFileSync(join(root, "sessions", "session-index.jsonl"), rows.map(row => JSON.stringify({
+    file: "", mtime: 0, sizeBytes: 0, date: "2026-05-12",
+    startedAt: "2026-05-12T10:00:00.000Z", endedAt: "2026-05-12T10:01:00.000Z",
+    cwd: "", project: "project", projectSlug: "project", archived: false,
+    models: [], userMessageCount: 1, toolsUsed: [], filesModified: [],
+    firstMessage: "", decisions: [], compactionSummaries: [], totalCost: 0, totalTokens: 0,
+    _indexText: "", ...row,
+  })).join("\n") + "\n");
+  store.load();
+  return store;
+}
+
+test("automatic session context is directory-bound, not display-name or substring scoped", () => {
+  const root = tempRoot(), a = join(root, "a", "project"), b = join(root, "b", "project"),
+    c = join(root, "otherproject");
+  for (const dir of [a,b,c]) mkdirSync(dir, { recursive: true });
+  // Same package name is also insufficient to establish a shared boundary.
+  for (const dir of [a,b]) writeFileSync(join(dir,"package.json"), JSON.stringify({name:"same-fixture"}));
+  const store = scopedStore(root, [
+    {id:"a",cwd:a,firstMessage:"Local fact",decisions:["Local decision"],toolsUsed:["local-tool"]},
+    {id:"b",cwd:b,firstMessage:"Foreign fact",name:"Foreign name",decisions:["Foreign decision"],toolsUsed:["foreign-tool"]},
+    {id:"c",cwd:c,project:"otherproject",firstMessage:"Similar label fact"},
+    {id:"unknown",cwd:"",firstMessage:"Unknown fact"},
+    {id:"relative",cwd:"project",firstMessage:"Relative fact"},
+    {id:"missing",cwd:join(root,"missing"),firstMessage:"Missing fact"},
+    {id:"archived",cwd:a,archived:true,firstMessage:"Archived fact"},
+    {id:"yesterday",cwd:a,date:"2026-05-11",firstMessage:"Yesterday fact"},
+  ]);
+  const block = buildSessionContextBlock(store,"2026-05-12",a);
+  expect(block).toContain("Local fact");
+  expect(block).toContain("Local decision");
+  expect(block).toContain("local-tool");
+  for(const marker of ["Foreign","foreign-tool","Similar label","Unknown","Relative","Missing","Archived","Yesterday"]) expect(block).not.toContain(marker);
+  const switched = buildSessionContextBlock(store,"2026-05-12",b);
+  expect(switched).toContain("Foreign name");
+  expect(switched).toContain("Foreign decision");
+  expect(switched).not.toContain("Local fact");
+  expect(buildSessionContextBlock(store,"2026-05-12")).toBe("");
+  expect(buildSessionContextBlock(store,"2026-05-12","project")).toBe("");
+  expect(buildSessionContextBlock(store,"2026-05-12",join(root,"missing"))).toBe("");
+  // Explicit owner/session search remains available across the index.
+  expect(store.list({}).map(s=>s.id)).toContain("b");
+});
+
+test("automatic session limit is applied after exact scope filtering", () => {
+  const root=tempRoot(), a=join(root,"local"), b=join(root,"foreign");
+  mkdirSync(a);mkdirSync(b);
+  const store=scopedStore(root,[
+    ...[1,2,3,4].map(i=>({id:"foreign"+i,cwd:b,startedAt:`2026-05-12T19:0${i}:00.000Z`,firstMessage:"Foreign "+i})),
+    ...[1,2,3,4].map(i=>({id:"local"+i,cwd:a,startedAt:`2026-05-12T10:0${i}:00.000Z`,firstMessage:"Local "+i})),
+  ]);
+  const block=buildSessionContextBlock(store,"2026-05-12",a);
+  expect(block).toContain("Local 4");expect(block).toContain("Local 3");expect(block).toContain("Local 2");
+  expect(block).not.toContain("Local 1");expect(block).not.toContain("Foreign");
+  expect(block.split("\n").filter(line=>line.startsWith("- "))).toHaveLength(3);
+});
+
+test("same resolved git root allows subdirectory continuity but separate checkout stays excluded", () => {
+  const root=tempRoot(), a=join(root,"checkout-a"), b=join(root,"checkout-b");
+  const sub=join(a,"src");
+  for(const dir of [a,b]){
+    mkdirSync(join(dir,".git"),{recursive:true});
+    writeFileSync(join(dir,".git","config"),'[remote "origin"]\n  url = https://example.invalid/fixture.git\n');
+  }
+  mkdirSync(sub);
+  const store=scopedStore(root,[
+    {id:"local",cwd:a,firstMessage:"Same checkout"},
+    {id:"foreign",cwd:b,firstMessage:"Separate checkout"},
+  ]);
+  const block=buildSessionContextBlock(store,"2026-05-12",sub);
+  expect(block).toContain("Same checkout");expect(block).not.toContain("Separate checkout");
 });
