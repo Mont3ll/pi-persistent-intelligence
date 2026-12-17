@@ -12,8 +12,9 @@
  * - get(id): lookup by session id or file path
  * - getDecisions(since): extract #decision markers from recent sessions
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { resolveProjectIdentity } from "../profile";
 import { discoverSessionFiles, parseSession, readSessionId, type ParsedSession } from "./parser";
 import { buildIndex, search as bm25Search, tokenize, type BM25Index, type BM25Document } from "./bm25";
 
@@ -79,6 +80,26 @@ export interface SearchResult {
   matchedTerms: string[];
   /** PI memory cross-ref: inbox candidate IDs from the same day */
   relatedCandidates?: string[];
+}
+
+/** Automatic context has a stricter boundary than explicit session search.
+ * Resolve the indexed header cwd, never the display label or folder slug.
+ * Keep separate checkouts and weak-name collisions isolated: only a shared
+ * resolved git root (with the same PI identity) or exact directory qualifies.
+ * Unknown, relative, missing or unreadable directories fail closed.
+ */
+function automaticSessionScope(cwd: unknown): string | null {
+  if (typeof cwd !== "string" || !isAbsolute(cwd)) return null;
+  try {
+    const directory = realpathSync(cwd);
+    if (!statSync(directory).isDirectory()) return null;
+    const identity = resolveProjectIdentity(directory);
+    const boundary = identity.git_root ? realpathSync(identity.git_root) : directory;
+    if (!statSync(boundary).isDirectory()) return null;
+    return JSON.stringify([identity.source, identity.project_id, boundary]);
+  } catch {
+    return null;
+  }
 }
 
 // ─── Store ────────────────────────────────────────────────────────────
@@ -251,9 +272,17 @@ export class SessionStore {
     return this.records.size;
   }
 
-  /** Return today's sessions for context injection */
-  getTodaySummary(today: string, maxSessions = 3): string {
-    const sessions = this.list({ after: today, before: today, includeArchived: false, limit: maxSessions });
+  /** Return today's project-local sessions for automatic context injection.
+   * No resolved current cwd means no automatic session context. Filter
+   * before limiting so unrelated recent sessions cannot crowd out local ones.
+   */
+  getTodaySummary(today: string, maxSessions = 3, cwd?: string): string {
+    const scope = automaticSessionScope(cwd);
+    if (!scope) return "";
+    const sessions = [...this.records.values()]
+      .filter((s) => s.date === today && !s.archived && automaticSessionScope(s.cwd) === scope)
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+      .slice(0, maxSessions);
     if (sessions.length === 0) return "";
 
     const lines = [`Recent sessions (${today}):`];

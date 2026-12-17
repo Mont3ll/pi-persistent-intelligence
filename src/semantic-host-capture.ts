@@ -1,5 +1,9 @@
 import type { SemanticAdapter } from "./semantic-assessment";
 import { commandSemanticAdapter } from "./semantic-assessment-command";
+import { isAbsolute,join } from "node:path";
+import { realpathSync,mkdtempSync,mkdirSync,rmSync } from "node:fs";
+import {tmpdir} from "node:os";
+import { createHash } from "node:crypto";
 
 interface PersistedUserEntry {
   type: string;
@@ -76,4 +80,32 @@ export function configuredSemanticAutoAdapter(): SemanticAdapter | null {
         && arg.length <= 1024)) return null;
     return commandSemanticAdapter(bin, args, 20_000);
   } catch { return null; }
+}
+
+/** Separate explicit operator approval for PRIVATE host review, not inherited
+ * from synthetic subscription manifests. No automatic SDK/auth discovery.
+ * The chosen executable is trusted operator code, not an OS sandbox. */
+export function configuredTypedReviewAdapter(root:string,projectId:string): {adapter:SemanticAdapter;stillApproved:()=>boolean}|null {
+  const keys=["PI_R4_TYPED_REVIEW_APPROVED","PI_R4_TYPED_PROJECT_ID","PI_R4_TYPED_ROOT","PI_R4_TYPED_DESTINATION","PI_R4_TYPED_RETENTION","PI_R4_DATA_TRANSMISSION_APPROVED","PI_R4_MODEL_BIN","PI_R4_MODEL_ARGS","PI_R4_PI_PROVIDER","PI_R4_PI_MODEL","PI_R4_PI_API_KEY"] as const;
+  const values=keys.map(k=>process.env[k]??"");
+  const [approval,project,approvedRoot,destination,retention,transmission,bin,raw,provider,model,key]=values;
+  if(approval!=="yes"||project!==projectId||!approvedRoot||!isAbsolute(approvedRoot)||!destination?.trim()||!retention?.trim()||transmission!=="yes"||!bin||!isAbsolute(bin)||!raw||!provider?.trim()||!model?.trim()||!key?.trim())return null;
+  try{
+    if(realpathSync(root)!==approvedRoot)return null;
+    const args:unknown=JSON.parse(raw);
+    if(!Array.isArray(args)||args.length>8||!args.every(a=>typeof a==="string"&&a.length<=1024))return null;
+    const signature=createHash("sha256").update(JSON.stringify(values)).digest("hex");
+    const stillApproved=()=>{try{return realpathSync(root)===approvedRoot&&createHash("sha256").update(JSON.stringify(keys.map(k=>process.env[k]??""))).digest("hex")===signature;}catch{return false;}};
+    // Explicit environment; no ambient OAuth, NODE_PATH, preload or proxy.
+    const adapter:SemanticAdapter={async assess(req){
+      if(!stillApproved())throw Error("typed_review_approval_changed");
+      const dir=mkdtempSync(join(tmpdir(),"pi-typed-review-child-"));
+      try{
+        const home=join(dir,"home"),tmp=join(dir,"tmp");mkdirSync(home,{mode:0o700});mkdirSync(tmp,{mode:0o700});
+        return await commandSemanticAdapter(bin,args,20000,{PATH:"/usr/bin:/bin",HOME:home,TMPDIR:tmp,
+          PI_R4_PI_PROVIDER:provider,PI_R4_PI_MODEL:model,PI_R4_PI_API_KEY:key,PI_R4_TYPED_DESTINATION:destination,PI_R4_TYPED_RETENTION:retention},dir).assess(req);
+      }finally{rmSync(dir,{recursive:true,force:true});}
+    }};
+    return {adapter,stillApproved};
+  }catch{return null;}
 }
