@@ -11,3 +11,7 @@ No typed permit, automatic fact retention, distributed lease, atomic consent rev
 ## Contention during governed apply
 
 For hybrid calls, writer contention at apply returns hybrid_writer_busy and a stale generation returns hybrid_generation_stale. Both report zero applied operations without a receipt. Status is candidate_created if this invocation already accrued a candidate, otherwise held. Inspect live state before reconciliation because a competing writer may have committed. No automatic retry, lock removal by the losing caller or permit reuse. Other exceptions propagate. Existing legacy callers retain their error behavior.
+
+## Evidence identity
+
+Both guarded semantic automatic paths require exactly one candidate evidence reference and exactly one stored row for that ID. The current-state gate repeats in the transaction workspace. Conflicting or identical duplicates block the automatic add in either order. No rows are removed or repaired. Unrelated IDs do not count toward the referenced ID's multiplicity. This does not provide atomic external approval revocation.

@@ -507,3 +507,38 @@ test("hybrid apply reports writer contention and preserves the other writer's lo
     rmSync(f.tmp, { recursive: true, force: true });
   }
 });
+
+for (const order of ["valid-first", "conflict-first", "identical"]) {
+  test("automatic apply rejects duplicate source evidence after permit issuance: " + order, () => {
+      const f=fixture(true);
+      try{
+        const req=semanticRequest(original);
+        const plan=planSemanticCapture(original,validateSemanticProposal(req,assessed()),f.projectId);
+        expect(materializeSemanticCaptureCandidates(f.root,original,plan,f.projectId,now).created).toBe(1);
+        const candidate=listCandidates(f.root)[0]!, evidence=readEvidenceRecords(f.root)[0]!;
+        if(candidate.capture_source?.version!==2)throw Error("expected_v2_source");
+        const trustedTranscriptOptions={trustedSessionDirs:[f.sessions]};
+        expect(semanticAutoCurrentStateAllowsNewAdd(f.root,candidate)).toBe(true);
+        const supervised=curateInbox(f.root,{now,mode:"supervised",minEvidenceCount:1,trustedTranscriptOptions});
+        const op={...supervised.ops.find(o=>o.candidate_id===candidate.id)!,default_selected:true};
+        expect(op.record?.statement).toBe(instruction);
+        const patch:MemoryPatch={...supervised,patch_id:supervised.patch_id+"_mutation",mode:"auto",ops:[op]};
+        const input={original,first:plan,second:plan,candidate,evidence,projectId:f.projectId,
+          proposalGeneration:0,patch,op};
+        const permit=issueSemanticAutoPermit(input);
+        if(!permit)throw Error("expected_genuine_permit");
+        expect(permitsSemanticAutoOperation(permit,op,candidate,0)).toBe(true);
+        const duplicate = order === "identical" ? evidence : { ...evidence, source_turn_id: "foreign-turn" };
+        const rows = order === "conflict-first" ? [duplicate, evidence] : [evidence, duplicate];
+        writeFileSync(ensureMemoryDirs(f.root).memory.evidence, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+        expect(readEvidenceRecords(f.root)).toHaveLength(2);
+        expect(semanticAutoCurrentStateAllowsNewAdd(f.root, candidate)).toBe(false);
+        const receipt = applyPatch(f.root, patch, { now, selectedOpIds: [op.op_id],
+          expectedGeneration: 0, semanticAutoPermit: permit, trustedTranscriptOptions });
+        expect(receipt.applied_ops).toHaveLength(0);
+        expect(loadActiveRecords(f.root)).toHaveLength(0);
+        expect(readCanonicalGeneration(f.root)).toBe(0);
+        expect(readEvidenceRecords(f.root)).toEqual(rows);
+      } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+}
