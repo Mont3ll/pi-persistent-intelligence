@@ -1,3 +1,4 @@
+import { GovernanceWriterBusyError, StaleCanonicalGenerationError } from "./governance-writer-lock";
 import { hybridInstructionScreen } from "./semantic-hybrid-screen";
 import { scanSecrets } from "./secret-scanner";
 import { createHash } from "node:crypto";
@@ -223,12 +224,21 @@ async function runPromotion(options: SemanticAutoPromotionOptions, hybrid?: Hybr
   // trusted source, live policy, identity, trust and evidence are checked in
   // the transaction workspace. The expected generation prevents racing an
   // intervening canonical mutation.
-  const receipt = applyPatch(root, autoPatch, {
-    now, selectedOpIds: [autoOp.op_id],
-    expectedGeneration: proposalGeneration,
-    trustedTranscriptOptions: options.trustedTranscriptOptions,
-    semanticAutoPermit: permit,
-  });
+  let receipt: MemoryPatch;
+  try {
+    receipt = applyPatch(root, autoPatch, {
+      now, selectedOpIds: [autoOp.op_id],
+      expectedGeneration: proposalGeneration,
+      trustedTranscriptOptions: options.trustedTranscriptOptions,
+      semanticAutoPermit: permit,
+    });
+  } catch (error) {
+    if (hybrid && error instanceof GovernanceWriterBusyError)
+      return held("hybrid_writer_busy", created);
+    if (hybrid && error instanceof StaleCanonicalGenerationError)
+      return held("hybrid_generation_stale", created);
+    throw error;
+  }
   return {
     status: receipt.applied_ops.includes(autoOp.op_id) ? "applied"
       : created ? "candidate_created" : "held",

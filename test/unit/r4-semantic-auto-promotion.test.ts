@@ -1,3 +1,4 @@
+import { acquireGovernanceWriterLock, readGovernanceWriterLock } from "../../src/governance-writer-lock";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -475,5 +476,34 @@ describe("hybrid project instruction governance", () => {
         if (scenario === "revoked") expect(result.reason).toBe("hybrid_state_changed");
       } finally { rmSync(f.tmp, { recursive: true, force: true }); }
     });
+  }
+});
+
+test("hybrid apply reports writer contention and preserves the other writer's lock", async () => {
+  const f = fixture(true);
+  const lock = acquireGovernanceWriterLock(f.root, { transactionId: "competing_writer", now });
+  const typed = () => adapterFor(() => {
+    const { start, end, ...p } = assessed().propositions[0]!;
+    return { ...assessed(), propositions: [{ ...p, kind: "instruction" }] };
+  }).adapter;
+  const legacy = adapterFor();
+  try {
+    const result = await promoteHybridProjectInstruction({
+      root: f.root, projectId: f.projectId, now, original, adapter: legacy.adapter,
+      trustedTranscriptOptions: { trustedSessionDirs: [f.sessions] },
+      stillApproved: () => true, typedPrimary: typed(), typedConfirmation: typed(),
+      canonicalContextAdapter: { assess: async () => { throw new Error("expected empty context"); } },
+    });
+    expect(result).toMatchObject({ status: "candidate_created", reason: "hybrid_writer_busy",
+      candidates_created: 1, applied_ops: 0 });
+    expect(result.receipt).toBeUndefined();
+    expect(legacy.calls()).toBe(2);
+    expect(readGovernanceWriterLock(f.root)?.transaction_id).toBe("competing_writer");
+    expect(loadActiveRecords(f.root)).toHaveLength(0);
+    expect(readCanonicalGeneration(f.root)).toBe(0);
+    expect(listCandidates(f.root)).toHaveLength(1);
+  } finally {
+    lock.release();
+    rmSync(f.tmp, { recursive: true, force: true });
   }
 });

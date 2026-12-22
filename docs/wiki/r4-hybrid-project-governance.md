@@ -7,3 +7,7 @@ The source must be recoverable from the trusted transcript. Two typed reviews mu
 The existing guarded-project policy, curator proposal, revalidation, ephemeral permit and generation-checked transaction remain necessary. Canonical assessment is required for nonempty eligible context and has veto authority only. A later hold can leave a supervised candidate. Inspect the returned reason and receipt. Existing callers retain their previous behavior.
 
 No typed permit, automatic fact retention, distributed lease, atomic consent revocation, provider qualification or release approval is implied. Host integration and independent factual governance remain open.
+
+## Contention during governed apply
+
+For hybrid calls, writer contention at apply returns hybrid_writer_busy and a stale generation returns hybrid_generation_stale. Both report zero applied operations without a receipt. Status is candidate_created if this invocation already accrued a candidate, otherwise held. Inspect live state before reconciliation because a competing writer may have committed. No automatic retry, lock removal by the losing caller or permit reuse. Other exceptions propagate. Existing legacy callers retain their error behavior.
