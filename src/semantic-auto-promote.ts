@@ -1,3 +1,5 @@
+import { hybridInstructionScreen } from "./semantic-hybrid-screen";
+import { scanSecrets } from "./secret-scanner";
 import { createHash } from "node:crypto";
 import { loadConfig } from "./config";
 import { curateInbox } from "./curator";
@@ -11,7 +13,7 @@ import { semanticCandidateId } from "./semantic-source-binding";
 import { issueSemanticAutoPermit } from "./semantic-auto-permit";
 import { semanticAutoCurrentStateAllowsNewAdd } from "./semantic-auto-current-state";
 import { assessCanonicalContext, type CanonicalContextAdapter } from "./semantic-canonical-context";
-import { verifyCandidateTranscriptSource, type TranscriptProofOptions } from "./transcript-proof";
+import { resolveQueuedSemanticTurn, verifyCandidateTranscriptSource, type TranscriptProofOptions } from "./transcript-proof";
 import type { OriginalTurn, SemanticAdapter } from "./semantic-assessment";
 import type { MemoryPatch } from "./types";
 
@@ -49,6 +51,42 @@ export interface SemanticAutoPromotionResult {
 export async function promoteSemanticTurnAutomatically(
   options: SemanticAutoPromotionOptions,
 ): Promise<SemanticAutoPromotionResult> {
+  return runPromotion(options);
+}
+
+export interface HybridPromotionOptions extends SemanticAutoPromotionOptions {
+  typedPrimary: SemanticAdapter;
+  typedConfirmation: SemanticAdapter;
+  canonicalContextAdapter: CanonicalContextAdapter;
+  stillApproved: () => boolean;
+}
+
+/** Explicit trusted experimental caller only. No host activation or queue retry. */
+export async function promoteHybridProjectInstruction(input: HybridPromotionOptions): Promise<SemanticAutoPromotionResult> {
+  const options = Object.freeze({ ...input, original: Object.freeze({ ...input.original }) });
+  const reject = (reason: string): SemanticAutoPromotionResult =>
+    ({ status: "held", reason, candidates_created: 0, applied_ops: 0 });
+  if (!options.typedPrimary || !options.typedConfirmation || options.typedPrimary === options.typedConfirmation
+    || typeof options.typedPrimary.assess !== "function" || typeof options.typedConfirmation.assess !== "function"
+    || typeof options.canonicalContextAdapter?.assess !== "function"
+    || typeof options.stillApproved !== "function") return reject("hybrid_adapter_invalid");
+  if (!options.stillApproved() || scanSecrets(options.original.text).findings.length)
+    return reject("hybrid_admission_denied");
+  const source = { sessionId: options.original.sessionId, turnId: options.original.turnId,
+    projectId: options.projectId, sourceHash: createHash("sha256").update(options.original.text).digest("hex") };
+  const initialGeneration = readCanonicalGeneration(options.root);
+  const initialPolicy = JSON.stringify(loadConfig(options.root));
+  const approved = () => readCanonicalGeneration(options.root) === initialGeneration
+    && JSON.stringify(loadConfig(options.root)) === initialPolicy && options.stillApproved() === true
+    && resolveQueuedSemanticTurn(source, options.trustedTranscriptOptions)?.text === options.original.text
+    && !readEvidenceRecords(options.root).some(e => e.source_session_id === source.sessionId
+      && e.source_turn_id === source.turnId && (e.redaction_status === "deleted" || e.redaction_status === "redacted"));
+  if (!approved()) return reject("hybrid_source_unverified");
+  const guarded = { ...options, stillApproved: approved };
+  return runPromotion(guarded, guarded);
+}
+
+async function runPromotion(options: SemanticAutoPromotionOptions, hybrid?: HybridPromotionOptions): Promise<SemanticAutoPromotionResult> {
   const { root, original, projectId, now, adapter } = options;
   const held = (reason: string, candidates_created = 0): SemanticAutoPromotionResult =>
     ({ status: candidates_created ? "candidate_created" : "held",
@@ -60,7 +98,16 @@ export async function promoteSemanticTurnAutomatically(
     || !projectId || !original.text || original.text.length > 32_000)
     return held("invalid_original_turn");
 
+  if (hybrid) {
+    const generation = readCanonicalGeneration(root);
+    const fresh = () => hybrid.stillApproved() && readCanonicalGeneration(root) === generation
+      && JSON.stringify(loadConfig(root)) === JSON.stringify(cfg);
+    const veto = await hybridInstructionScreen(original, hybrid.typedPrimary, hybrid.typedConfirmation, fresh);
+    if (veto) return held(veto);
+    if (!fresh()) return held("hybrid_state_changed");
+  }
   const first = await proposeSemanticCapturePlan(original, projectId, adapter);
+  if (hybrid && !hybrid.stillApproved()) return held("hybrid_admission_changed");
   const firstEntry = first.entries[0];
   if (first.outcome !== "proposed") return held("semantic_abstained");
   // Accrue supervised project propositions before the unchanged single-entry
@@ -115,9 +162,24 @@ export async function promoteSemanticTurnAutomatically(
     || readCanonicalGeneration(root) !== proposalGeneration)
     return held("curator_requires_review", created);
 
+  const current = () => {
+    if (!hybrid) return true;
+    const live = loadConfig(root);
+    if (!hybrid.stillApproved() || JSON.stringify(live) !== JSON.stringify(cfg)
+      || readCanonicalGeneration(root) !== proposalGeneration) return false;
+    const pending = listCandidates(root).filter(c => c.id === candidateId);
+    const records = readEvidenceRecords(root).filter(e => e.id === evidence.id);
+    return pending.length === 1 && records.length === 1
+      && JSON.stringify(pending[0]) === JSON.stringify(candidate)
+      && JSON.stringify(records[0]) === JSON.stringify(evidence)
+      && verifyCandidateTranscriptSource(candidate, evidence, options.trustedTranscriptOptions).verified
+      && semanticAutoCurrentStateAllowsNewAdd(root, candidate);
+  };
+  if (hybrid && !current()) return held("hybrid_state_changed", created);
   // Freshly recheck semantic attribution before making a governed attempt.
   // No model-provided operation or persisted eligibility field is trusted.
   const second = await proposeSemanticCapturePlan(original, projectId, adapter);
+  if (hybrid && !current()) return held("hybrid_state_changed", created);
   if (second.outcome !== "proposed" || second.entries.length !== 1
     || JSON.stringify(first.entries) !== JSON.stringify(second.entries)) {
     // A fresh mixed assessment cannot authorize the old proposal. Retain
@@ -141,6 +203,7 @@ export async function promoteSemanticTurnAutomatically(
     if (!semanticAutoCurrentStateAllowsNewAdd(root, candidate))
       return held("canonical_match_or_verification_requires_review", created);
   }
+  if (hybrid && !current()) return held("hybrid_state_changed", created);
   const autoOp = { ...selected, default_selected: true };
   const autoPatch: MemoryPatch = {
     ...proposal,

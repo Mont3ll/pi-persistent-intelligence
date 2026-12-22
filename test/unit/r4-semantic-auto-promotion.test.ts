@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../../src/config";
 import { ensureMemoryDirs } from "../../src/paths";
-import { promoteSemanticTurnAutomatically } from "../../src/semantic-auto-promote";
+import { promoteHybridProjectInstruction, promoteSemanticTurnAutomatically } from "../../src/semantic-auto-promote";
 import { listCandidates, replaceCandidates } from "../../src/inbox";
 import { readEvidenceRecords } from "../../src/evidence";
 import { loadActiveRecords } from "../../src/store";
@@ -438,4 +438,42 @@ describe("R4 opt-in semantic auto L2 guarded end-to-end (isolated stores)", () =
       expect(loadActiveRecords(f.root)).toHaveLength(0);
     } finally { rmSync(f.tmp, { recursive: true, force: true }); }
   });
+});
+
+describe("hybrid project instruction governance", () => {
+  for (const scenario of ["agree", "fact", "task", "disagree", "revoked", "missing", "invalid", "disabled"]) {
+    test(scenario, async () => {
+      const f = fixture(scenario !== "disabled"), legacy = adapterFor();
+      let approved = true;
+      const typed = (kind: string) => {
+        const { start, end, ...p } = assessed().propositions[0]!;
+        return { ...assessed(), propositions: [{ ...p, kind }] };
+      };
+      const primary = adapterFor(() => scenario === "invalid" ? {} :
+        typed(scenario === "fact" || scenario === "task" ? scenario : "instruction"));
+      const confirmation = adapterFor(() => {
+        if (scenario === "revoked") approved = false;
+        return typed(scenario === "disagree" ? "fact" : "instruction");
+      });
+      try {
+        if (scenario === "missing") rmSync(f.sessionFile);
+        const result = await promoteHybridProjectInstruction({
+          root: f.root, projectId: f.projectId, now, original, adapter: legacy.adapter,
+          trustedTranscriptOptions: { trustedSessionDirs: [f.sessions] },
+          stillApproved: () => approved, typedPrimary: primary.adapter, typedConfirmation: confirmation.adapter,
+          canonicalContextAdapter: { assess: async () => { throw new Error("expected empty context"); } },
+        });
+        const success = scenario === "agree";
+        const skipped = scenario === "disabled" || scenario === "missing";
+        expect(primary.calls()).toBe(skipped ? 0 : 1);
+        expect(confirmation.calls()).toBe(["agree", "revoked", "disagree"].includes(scenario) ? 1 : 0);
+        expect(legacy.calls()).toBe(success ? 2 : 0);
+        if (!success) expect(listCandidates(f.root)).toHaveLength(0);
+        expect(result.applied_ops).toBe(success ? 1 : 0);
+        expect(loadActiveRecords(f.root)).toHaveLength(success ? 1 : 0);
+        expect(readCanonicalGeneration(f.root)).toBe(success ? 1 : 0);
+        if (scenario === "revoked") expect(result.reason).toBe("hybrid_state_changed");
+      } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+    });
+  }
 });
