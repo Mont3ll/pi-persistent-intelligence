@@ -1,3 +1,6 @@
+import { realpathSync } from "node:fs";
+import { factStoreIdentity } from "./semantic-fact-store";
+import { transactionWorkspacePath } from "./governance-transaction";
 import { randomUUID, createHash } from "node:crypto";
 import { loadConfig } from "./config";
 import { readEvidenceRecords } from "./evidence";
@@ -60,11 +63,21 @@ function snapshot(root: string, id: string) {
 }
 
 // Private process-local capability. Only this coordinator can populate the map.
-const leases = new WeakMap<SemanticAutoPermit, { identity: string; op: string; generation: number; expires: number }>();
+const leases = new WeakMap<SemanticAutoPermit, { root: string; store: string; workspace: string; patch: string; identity: string; op: string; generation: number; expires: number }>();
+// Reject foreign presentation before recovery or any transaction-side effects.
+export function factDestinationMismatch(root: string, patch: MemoryPatch, permit?: SemanticAutoPermit) {
+  const lease = permit && leases.get(permit);
+  return !!lease && (factStoreIdentity(root) !== lease.store || JSON.stringify(patch) !== lease.patch);
+}
+
 export function consumeProjectFactPermit(root: string, op: PatchOp, permit?: SemanticAutoPermit, generation?: number) {
   if (!permit || !op.candidate_id) return false;
   const bound = leases.get(permit);
   if (!bound) return false;
+  if (factStoreIdentity(bound.root) !== bound.store) return false;
+  try {
+    if (realpathSync(root) !== bound.workspace) return false;
+  } catch { return false; }
   leases.delete(permit);
   if (bound.generation !== generation || Date.now() >= bound.expires || JSON.stringify(op) !== bound.op) return false;
   const live = snapshot(root, op.candidate_id);
@@ -72,11 +85,17 @@ export function consumeProjectFactPermit(root: string, op: PatchOp, permit?: Sem
 }
 
 export async function promoteHybridProjectFact(input: ProjectFactOptions) {
-  const { root, candidateId, projectId, now, primary, confirmation, canonical, approveProjectFact } = input;
+  const { root: requestedRoot, candidateId, projectId, now, primary, confirmation, canonical, approveProjectFact } = input;
   const held = (reason: string) => ({ status: "held" as const, reason, applied_ops: 0, receipt: undefined });
   if (!projectId || !candidateId || primary === confirmation || typeof primary?.assess !== "function"
     || typeof confirmation?.assess !== "function" || typeof canonical?.assess !== "function"
-    || typeof approveProjectFact !== "function" || approveProjectFact() !== true) return held("fact_admission_denied");
+    || typeof approveProjectFact !== "function") return held("fact_admission_denied");
+  const store = factStoreIdentity(requestedRoot);
+  if (!store) return held("fact_store_unavailable");
+  if (approveProjectFact() !== true) return held("fact_admission_denied");
+  if (factStoreIdentity(requestedRoot) !== store) return held("fact_store_changed");
+  const root = realpathSync(requestedRoot);
+  if (factStoreIdentity(root) !== store) return held("fact_store_changed");
   const proof: TranscriptProofOptions = input.trustedTranscriptOptions?.trustedSessionDirs
     ? { trustedSessionDirs: [...input.trustedTranscriptOptions.trustedSessionDirs] } : {};
   const generation = readCanonicalGeneration(root);
@@ -84,14 +103,14 @@ export async function promoteHybridProjectFact(input: ProjectFactOptions) {
   if (!first || first.c.scope_targets?.[0]?.project !== projectId) return held("fact_ineligible");
   const { c, e, source, cfg } = first;
   const current = () => {
-    if (approveProjectFact() !== true || generation !== readCanonicalGeneration(root)
+    if (approveProjectFact() !== true || factStoreIdentity(root) !== store || generation !== readCanonicalGeneration(root)
       || snapshot(root, candidateId)?.identity !== first.identity) return;
     const turn = resolveQueuedSemanticTurn({ sessionId: source.session_id, turnId: source.turn_id,
       sourceHash: source.original_message_sha256, projectId }, proof);
     return turn?.text === c.text ? turn : undefined;
   };
   const { curateInbox } = await import("./curator");
-  const { applyPatch } = await import("./patch");
+  const { applyPatch, transactionIdForAttempt } = await import("./patch");
   if (!current()) return held("fact_source_changed");
   const proposal = curateInbox(root, { mode: "supervised", now, governanceMode: cfg.governance.mode,
     minEvidenceCount: 1, trustedTranscriptOptions: proof });
@@ -120,7 +139,8 @@ export async function promoteHybridProjectFact(input: ProjectFactOptions) {
   const patch: MemoryPatch = { ...proposal, ops: [op], mode: "auto",
     patch_id: "patch_fact_" + randomUUID(), summary: "Project fact for context only" };
   const permit = Object.freeze({}) as SemanticAutoPermit;
-  leases.set(permit, { identity: first.identity, op: JSON.stringify(op), generation, expires: Date.now() + 60000 });
+  const workspace = transactionWorkspacePath(root, transactionIdForAttempt(root, patch, [op.op_id]));
+  leases.set(permit, { root, store, workspace, patch: JSON.stringify(patch), identity: first.identity, op: JSON.stringify(op), generation, expires: Date.now() + 60000 });
   try {
     const receipt = applyPatch(root, patch, { now, selectedOpIds: [op.op_id], expectedGeneration: generation,
       trustedTranscriptOptions: proof, semanticAutoPermit: permit });

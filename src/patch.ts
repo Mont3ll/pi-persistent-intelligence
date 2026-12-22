@@ -1,3 +1,4 @@
+import { factDestinationMismatch } from "./semantic-fact-promote";
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { readCanonicalGeneration } from "./governance-generation";
@@ -53,7 +54,7 @@ function attemptIdentity(patch: MemoryPatch, selectedOpIds?: string[]): string {
   return `${patch.patch_id}.s${signature}`;
 }
 
-function transactionIdForAttempt(root: string, patch: MemoryPatch, selectedOpIds?: string[]): string {
+export function transactionIdForAttempt(root: string, patch: MemoryPatch, selectedOpIds?: string[]): string {
   const id = attemptIdentity(patch, selectedOpIds);
   if (mayReplayCompletedReceipt(patch, selectedOpIds)) return id;
   return `${id}.g${readCanonicalGeneration(root)}`;
@@ -128,6 +129,11 @@ function matchingLegacyReceipt(
 
 export function applyPatch(root: string, patch: MemoryPatch, options: ApplyPatchOptions): MemoryPatch {
   validatePatchId(patch.patch_id);
+  if (factDestinationMismatch(root, patch, options.semanticAutoPermit)) {
+    return { ...patch, status: "rejected_at_apply", applied_at: options.now, applied_ops: [],
+      skipped_ops: patch.ops.map(op => ({ op_id: op.op_id, reason: "capture_policy_hold" as const,
+        detail: "Factual authorization does not match the destination or proposal." })) };
+  }
 
   const privacyPurgeOpIds = selectedOps(patch, options.selectedOpIds).filter(
     (op) => op.op === "delete" && op.deletion_mode === "privacy_purge").map(op => op.op_id);
