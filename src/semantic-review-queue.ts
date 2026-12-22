@@ -195,3 +195,201 @@ export async function drainTypedReview(options:DrainOptions):Promise<string>{
  if(scanned.some(job=>job.state==="started"||job.state==="pending"))return "busy_or_budget";
  return "idle";
 }
+
+import { listCandidates } from "./inbox";
+import { factStoreIdentity } from "./semantic-fact-store";
+import { semanticCandidateCoversWholeTurn, semanticCandidateId, semanticTurnHasReviewEvidence } from "./semantic-source-binding";
+import type { CanonicalContextAdapter } from "./semantic-canonical-context";
+
+// Isolated, explicitly invoked experimental worker. Nothing in the host opts in.
+type PromotionLane = "fact" | "instruction";
+type PromotionJob = Pick<Job,"sessionId"|"turnId"|"projectId"|"sourceHash"|"ownerPid"|"id"> &
+  { lane: PromotionLane; candidateId: string; store: string; attempts: number };
+export interface PromotionWorker {
+  root: string;
+  projectId: string;
+  lane: PromotionLane;
+  experimentalSyntheticOnly: true;
+  maxAssessments: number;
+  approved: () => boolean;
+  primary: SemanticAdapter;
+  confirmation: SemanticAdapter;
+  canonical: CanonicalContextAdapter;
+  guarded?: SemanticAdapter;
+  trustedTranscriptOptions?: TranscriptProofOptions;
+}
+
+function promotionTx<T>(root: string, fn: (db: Db) => T): T {
+  const value = withDb(root, db => tx(db, () => {
+    db.exec(`CREATE TABLE IF NOT EXISTS promotions(
+      id TEXT PRIMARY KEY, store TEXT NOT NULL, projectId TEXT NOT NULL,
+      sessionId TEXT NOT NULL, turnId TEXT NOT NULL, sourceHash TEXT NOT NULL,
+      candidateId TEXT NOT NULL, lane TEXT NOT NULL, state TEXT NOT NULL,
+      reason TEXT NOT NULL, ownerPid INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL, finishedAt TEXT,
+      UNIQUE(projectId,sessionId,turnId));
+      CREATE TABLE IF NOT EXISTS promotion_calls(
+      job TEXT NOT NULL, stage TEXT NOT NULL, reservedAt TEXT NOT NULL, PRIMARY KEY(job,stage));
+      CREATE TABLE IF NOT EXISTS promotion_budget(
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), cap INTEGER NOT NULL);`);
+    return fn(db);
+  }));
+  if (value === null) throw Error("promotion_store_unavailable");
+  return value;
+}
+function promotionUsage(db: Db) {
+  return (db.query("SELECT count(*) AS n FROM promotion_calls").get() as {n:number}).n;
+}
+function promotionCap(db: Db) {
+  return (db.query("SELECT cap FROM promotion_budget WHERE singleton=1").get() as {cap:number}|null)?.cap ?? 0;
+}
+function eligibleMode(root: string, lane: PromotionLane) {
+  const cfg = loadConfig(root);
+  return lane === "fact" ? cfg.capture.semanticReview === "queued-typed"
+    && cfg.curator.semanticAuto === "off" && cfg.curator.autoCurate === "all-eligible"
+    && cfg.curator.minEvidenceCount === 1
+    : lane === "instruction" && cfg.capture.semanticReview !== "queued-typed"
+      && cfg.curator.semanticAuto === "guarded-project" && cfg.curator.autoCurate !== "off";
+}
+function permitted(w: PromotionWorker) {
+  return w.experimentalSyntheticOnly === true && safeId(w.projectId)
+    && Number.isSafeInteger(w.maxAssessments) && w.maxAssessments > 0 && w.maxAssessments <= 10000
+    && w.primary !== w.confirmation && typeof w.primary?.assess === "function"
+    && typeof w.confirmation?.assess === "function" && typeof w.canonical?.assess === "function"
+    && (w.lane === "fact" || typeof w.guarded?.assess === "function")
+    && typeof w.approved === "function" && w.approved() === true && eligibleMode(w.root,w.lane);
+}
+
+export function enqueuePromotion(w: PromotionWorker, input: string | OriginalTurn) {
+  if (!permitted(w)) return "disabled";
+  const {root,projectId,lane} = w;
+  const store = factStoreIdentity(root);
+  if (!store) return "held";
+  let turn: OriginalTurn;
+  if (lane === "fact") {
+    const matches = listCandidates(root).filter(c => c.id === input);
+    const c = matches[0];
+    if (matches.length !== 1 || !c || c.status !== "new" || c.memory_kind !== "fact"
+      || c.capture_source?.version !== 2 || c.scope_targets?.[0]?.project !== projectId
+      || !semanticCandidateCoversWholeTurn(c)) return "held";
+    turn = {sessionId:c.capture_source.session_id,turnId:c.capture_source.turn_id,text:c.text};
+  } else {
+    if (!input || typeof input === "string") return "held";
+    turn = {...input};
+  }
+  const {sessionId,turnId,text} = turn;
+  if (!safeId(sessionId) || !safeId(turnId) || !text?.trim() || text.length > 300
+    || isSyntheticCaptureContext(text) || scanSecrets(text).findings.length || sourceBlocked(root,turn)) return "held";
+  const sourceHash = digest(text);
+  const candidateId = semanticCandidateId(sessionId,turnId,sourceHash,0,text.length,projectId);
+  if (lane === "fact" ? candidateId !== input :
+    semanticTurnHasReviewEvidence(readEvidenceRecords(root),sessionId,turnId,sourceHash)) return "held";
+  const id = digest(JSON.stringify(["promotion-v1",store,projectId,sessionId,turnId,sourceHash,lane]));
+  return promotionTx(root, db => {
+    const prior = db.query("SELECT id FROM promotions WHERE projectId=? AND sessionId=? AND turnId=?")
+      .get(projectId,sessionId,turnId) as {id:string}|null;
+    if (prior) return prior.id === id ? "existing" : "held";
+    if (lane === "fact" && !db.query("SELECT 1 FROM jobs WHERE id=? AND state='complete'")
+      .get(jobId(sessionId,turnId,sourceHash,projectId))) return "held";
+    if ((db.query("SELECT count(*) AS n FROM promotions").get() as {n:number}).n >= 10000) return "full";
+    db.query("INSERT OR IGNORE INTO promotion_budget VALUES(1,?)").run(w.maxAssessments);
+    if (promotionCap(db) !== w.maxAssessments) return "budget_mismatch";
+    db.query("INSERT INTO promotions(id,store,projectId,sessionId,turnId,sourceHash,candidateId,lane,state,reason,createdAt) VALUES(?,?,?,?,?,?,?,?,'pending','queued',?)")
+      .run(id,store,projectId,sessionId,turnId,sourceHash,candidateId,lane,new Date().toISOString());
+    return "queued";
+  });
+}
+
+export function promotionStatus(root: string, offset = 0) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > 10000) throw Error("invalid_offset");
+  const present = withDb(root, db => !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='promotions'").get(),false);
+  if (!present) return {cap:0,reserved:0,jobs:[]};
+  return promotionTx(root, db => ({
+    cap: promotionCap(db), reserved: promotionUsage(db),
+    jobs: db.query("SELECT id,candidateId,lane,state,reason,attempts,createdAt,finishedAt FROM promotions ORDER BY rowid DESC LIMIT 100 OFFSET ?").all(offset),
+  }));
+}
+
+export function acknowledgePromotion(root: string, id: string, workersStopped: boolean) {
+  if (workersStopped !== true) return false;
+  return promotionTx(root, db => {
+    const job = db.query("SELECT ownerPid FROM promotions WHERE id=? AND state='started'").get(id) as {ownerPid:number}|null;
+    if (!job || !Number.isSafeInteger(job.ownerPid) || job.ownerPid <= 0) return false;
+    try { process.kill(job.ownerPid,0); return false; }
+    catch (err) { if ((err as NodeJS.ErrnoException).code !== "ESRCH") return false; }
+    return db.query("UPDATE promotions SET state='held',reason='interrupted_reconcile',finishedAt=? WHERE id=? AND state='started'")
+      .run(new Date().toISOString(),id).changes === 1;
+  });
+}
+
+export async function drainPromotion(options: PromotionWorker): Promise<string> {
+  const w = Object.freeze({...options});
+  if (!permitted(w)) return "disabled";
+  const {root,projectId,lane} = w;
+  const store = factStoreIdentity(root);
+  if (!store) return "held";
+  const job = promotionTx(root, db => {
+    if (promotionCap(db) !== w.maxAssessments) return "budget_mismatch";
+    if (db.query("SELECT 1 FROM promotions WHERE state='started'").get()) return "busy";
+    const row = db.query("SELECT * FROM promotions WHERE projectId=? AND lane=? AND state='pending' ORDER BY rowid LIMIT 1")
+      .get(projectId,lane) as PromotionJob|null;
+    if (!row) return "idle";
+    if (row.store !== store) return "store_changed";
+    if (promotionUsage(db) >= promotionCap(db)) return "budget_exhausted";
+    db.query("UPDATE promotions SET state='started',reason='claimed',ownerPid=? WHERE id=?").run(process.pid,row.id);
+    return row;
+  });
+  if (typeof job === "string") return job;
+  const current = () => permitted(w) && factStoreIdentity(root) === store && !sourceBlocked(root,job)
+    && promotionTx(root, db => promotionCap(db) === w.maxAssessments &&
+      !!db.query("SELECT 1 FROM promotions WHERE id=? AND state='started' AND ownerPid=?").get(job.id,process.pid));
+  const finish = (state: string,reason: string) => {
+    if (factStoreIdentity(root) !== store) return "reconcile";
+    return promotionTx(root, db => db.query("UPDATE promotions SET state=?,reason=?,finishedAt=? WHERE id=? AND state='started' AND ownerPid=?")
+      .run(state,reason,new Date().toISOString(),job.id,process.pid).changes === 1 ? state : "reconcile");
+  };
+  let denied = "";
+  function reserve(stage: string) {
+    if (!current()) denied = "admission_changed";
+    else if (!promotionTx(root, db => {
+      if (promotionUsage(db) >= promotionCap(db) || promotionCap(db) !== w.maxAssessments) return false;
+      if (!db.query("SELECT 1 FROM promotions WHERE id=? AND state='started' AND ownerPid=?").get(job.id,process.pid)) return false;
+      db.query("INSERT INTO promotion_calls VALUES(?,?,?)").run(job.id,stage,new Date().toISOString());
+      db.query("UPDATE promotions SET attempts=attempts+1 WHERE id=?").run(job.id);
+      return true;
+    })) denied = "budget_exhausted";
+    if (denied) throw Error(denied);
+  }
+  const meter = (adapter: SemanticAdapter, stage: string): SemanticAdapter => ({
+    async assess(req) { reserve(stage); return adapter.assess(req); },
+  });
+  const canonical: CanonicalContextAdapter = {
+    async assess(req,signal) { reserve("canonical"); return w.canonical.assess(req,signal); },
+  };
+  try {
+    const turn = resolveQueuedSemanticTurn(job,w.trustedTranscriptOptions);
+    if (!turn || !current() || scanSecrets(turn.text).findings.length ||
+      semanticCandidateId(job.sessionId,job.turnId,job.sourceHash,0,turn.text.length,projectId) !== job.candidateId)
+      return finish("held","source_or_admission_changed");
+    const common = {root,projectId,now:new Date().toISOString(),trustedTranscriptOptions:w.trustedTranscriptOptions};
+    const primary = meter(w.primary,"primary"), confirmation = meter(w.confirmation,"confirmation");
+    let result: {applied_ops:number; reason:string};
+    if (lane === "fact") {
+      const {promoteHybridProjectFact} = await import("./semantic-fact-promote");
+      result = await promoteHybridProjectFact({...common,candidateId:job.candidateId,primary,confirmation,canonical,approveProjectFact:current});
+    } else {
+      if (!w.guarded || semanticTurnHasReviewEvidence(readEvidenceRecords(root),job.sessionId,job.turnId,job.sourceHash))
+        return finish("held","review_required");
+      const {promoteHybridProjectInstruction} = await import("./semantic-auto-promote");
+      let n = 0;
+      const adapter: SemanticAdapter = { async assess(req) {
+        if (++n > 2) throw Error("guarded_limit");
+        reserve("guarded_" + n);
+        return w.guarded!.assess(req);
+      }};
+      result = await promoteHybridProjectInstruction({...common,original:turn,typedPrimary:primary,
+        typedConfirmation:confirmation,canonicalContextAdapter:canonical,adapter,stillApproved:current});
+    }
+    return finish(result.applied_ops === 1 ? "applied" : "held",denied || result.reason);
+  } catch { return finish("failed","processing_failed_reconcile"); }
+}

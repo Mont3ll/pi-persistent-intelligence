@@ -220,3 +220,65 @@ for (const scenario of ["agree", "instruction", "revoked", "wrong-project", "def
     } finally { f.close(); }
   });
 }
+
+import { enqueuePromotion, drainPromotion, promotionStatus, type PromotionWorker } from "../../src/semantic-review-queue";
+for (const scenario of ["fact","budget","instruction","revoked","busy"]) {
+  test("durable promotion worker: "+scenario,async()=>{
+    const f=fixture();
+    try {
+      const rule=scenario==="instruction";
+      const turn=f.turn("promotion",rule?instruction:fact);
+      f.transcript([turn]);
+      if(rule) f.config("off",3,"guarded-project");
+      else {
+        expect(f.enqueue(turn)).toBe("queued");
+        expect(await drainTypedReview(f.opts())).toBe("complete");
+        const config=JSON.parse(readFileSync(f.paths.config,"utf8"));
+        config.curator.autoCurate="all-eligible";
+        config.curator.minEvidenceCount=1;
+        writeFileSync(f.paths.config,JSON.stringify(config));
+      }
+      let calls=0,approved=true;
+      let release!:()=>void;
+      const barrier=new Promise<void>(resolve=>{release=resolve;});
+      const typed=():SemanticAdapter=>({async assess(req){
+        calls++;
+        if(scenario==="busy") await barrier;
+        if(scenario==="revoked") approved=false;
+        return proposal(req);
+      }});
+      const worker:PromotionWorker={
+        root:f.root,projectId:f.projectId,lane:rule?"instruction":"fact",
+        experimentalSyntheticOnly:true,maxAssessments:scenario==="budget"?1:5,
+        trustedTranscriptOptions:{trustedSessionDirs:[f.sessions]},approved:()=>approved,
+        primary:typed(),confirmation:typed(),canonical:{async assess(){throw Error("empty context expected");}},
+        guarded:{async assess(req){
+          calls++;
+          const {kind,...item}=proposal(req).propositions[0]!;
+          return {...proposal(req),propositions:[{...item,start:0,end:instruction.length}]};
+        }},
+      };
+      const input=rule?turn:listCandidates(f.root)[0]!.id;
+      expect(enqueuePromotion({...worker,maxAssessments:0},input)).toBe("disabled");
+      expect(enqueuePromotion(worker,input)).toBe("queued");
+      expect(enqueuePromotion(worker,input)).toBe("existing");
+      expect(await drainPromotion({...worker,maxAssessments:9})).toBe("budget_mismatch");
+      const running=drainPromotion(worker);
+      if(scenario==="busy") {
+        try { expect(await drainPromotion(worker)).toBe("busy"); } finally { release(); }
+      }
+      const ok=scenario!=="revoked"&&scenario!=="budget";
+      expect(await running).toBe(ok?"applied":"held");
+      expect(calls).toBe(rule?4:ok?2:1);
+      const status=promotionStatus(f.root);
+      expect(status.reserved).toBe(calls);
+      expect(status.jobs).toHaveLength(1);
+      expect(JSON.stringify(status)).not.toContain(turn.text);
+      expect(loadActiveRecords(f.root)).toHaveLength(ok?1:0);
+      expect(typedReviewStatus(f.root).reserved).toBe(rule?0:1);
+      approved=true;
+      expect(await drainPromotion(worker)).toBe("idle");
+      expect(promotionStatus(f.root).reserved).toBe(calls);
+    } finally { f.close(); }
+  });
+}
