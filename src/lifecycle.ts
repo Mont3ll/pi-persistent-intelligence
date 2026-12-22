@@ -24,7 +24,8 @@ import { maybeCorrectionSignal } from "./corrections";
 import { actionsFromAgentMessages } from "./capture-activity";
 import { processCaptureTurn } from "./capture-coordinator";
 import { promoteSemanticTurnAutomatically } from "./semantic-auto-promote";
-import { configuredSemanticAutoAdapter, resolvePersistedSemanticUserTurn, type SemanticSessionManager } from "./semantic-host-capture";
+import { configuredSemanticAutoAdapter, configuredTypedReviewAdapter, resolvePersistedSemanticUserTurn, type SemanticSessionManager } from "./semantic-host-capture";
+import {typedReviewEnabled,enqueueTypedReview,drainTypedReview,typedReviewStatus} from "./semantic-review-queue";
 import { resolveProjectIdentity } from "./profile";
 import { isSyntheticCaptureContext } from "./capture-intent";
 import { resolveCaptureSessionIdentity } from "./capture-provenance";
@@ -82,8 +83,28 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
   // No repeated provider calls for the same persisted message in one
   // extension lifetime; normal candidate/evidence replays remain idempotent.
   const semanticTurnsSeen = new Set<string>();
+  let reviewEpoch=0, reviewRunning=false, typedSession=false;
+  function kickReview(ctx?:CommandUiContext){
+    if(reviewRunning||isChildProcess()||!typedReviewEnabled(state.root))return;
+    const root=state.root,epoch=reviewEpoch;
+    let projectId:string;
+    try{projectId=resolveProjectIdentity(state.sessionCwd).project_id;}catch{return;}
+    const configured=configuredTypedReviewAdapter(root,projectId);
+    if(!configured)return;
+    reviewRunning=true;
+    // Do not await a provider in an interactive lifecycle callback. The
+    // bounded transcript lookup is still synchronous local work.
+    void Promise.resolve().then(()=>drainTypedReview({root,projectId,now:dependencies.nowIso,adapter:configured.adapter,
+      stillApproved:()=>reviewEpoch===epoch&&state.root===root&&resolveProjectIdentity(state.sessionCwd).project_id===projectId&&configured.stillApproved()})).then(result=>{
+      if(reviewEpoch===epoch&&ctx?.hasUI){
+        const status=typedReviewStatus(root);
+        ctx.ui.notify("Typed review queue: "+result+"; reserved "+status.reserved+"/"+status.limit+". /memory-semantic-queue","info");
+      }
+    }).catch(()=>{if(reviewEpoch===epoch&&ctx?.hasUI)ctx.ui.notify("Typed review queue held; inspect /memory-semantic-queue","warning");}).finally(()=>{reviewRunning=false;});
+  }
   return {
     sessionStart: async (_event: any, ctx: CommandUiContext) => {
+      reviewEpoch++;
       semanticTurnsSeen.clear();
       // Resolve state.root from cwd settings.json (localPath cascade)
       const newRoot = resolveRoot(ctx.cwd);
@@ -99,6 +120,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
 
       ensureMemoryDirs(state.root);
       state.sessionCwd = ctx.cwd ?? process.cwd();
+      typedSession=typedReviewEnabled(state.root);
       state.inboxOverlayShown = false;  // reset per session
       await setupQmd(state.root);
 
@@ -119,7 +141,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       // candidates and ONLY with explicit source-aware auto curation enabled.
       // No timers, legacy backfill, or relaxed eligibility. The apply boundary
       // independently revalidates the original source and governs every write.
-      if (!isChildProcess()) {
+      if (!isChildProcess() && !typedReviewEnabled(state.root)) {
         try {
           const retry = retryVerifiedSourceCandidatesAtSessionStart(state.root, {
             now: dependencies.nowIso(),
@@ -263,6 +285,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       }
 
       if (ctx.hasUI) ctx.ui.notify("Persistent Intelligence ready", "info");
+      kickReview(ctx);
 
       // ── Version update check ──────────────────────────────────────────
       // Check npm registry for a newer version once per session, non-blocking.
@@ -418,7 +441,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
         cwd: ctx.cwd ?? state.sessionCwd,
         threadId: (event as { session_id?: string; sessionId?: string }).session_id ?? (event as { sessionId?: string }).sessionId ?? "current-session",
       });
-      const sessionBlock = buildSessionContextBlock(state.sessionStore, todayString());
+      const sessionBlock = buildSessionContextBlock(state.sessionStore, todayString(), ctx.cwd ?? state.sessionCwd);
       const inquiries = selectRelevantInquiries(state.root, {
         profile_id: context.processorTraces.length > 0 ? (context.selectedMemory[0]?.profile_id ?? undefined) : undefined,
         current_message: event.prompt ?? "",
@@ -442,7 +465,9 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       const captureActions = actionsFromAgentMessages(eventMessages, state.sessionCwd);
       const identity = resolveCaptureSessionIdentity(event, ctx);
       const captureSessionId = identity.session_id;
-      const semanticEnabled = loadConfig(state.root).curator.semanticAuto === "guarded-project";
+      const typedEnabled = typedReviewEnabled(state.root);
+      typedSession ||= typedEnabled;
+      const semanticEnabled = !typedSession && loadConfig(state.root).curator.semanticAuto === "guarded-project";
       const semanticAdapter = semanticEnabled ? configuredSemanticAutoAdapter() : null;
       for (const [messageIndex, msg] of eventMessages.entries()) {
         if (msg.role === "user" && !msg.customType) {
@@ -480,7 +505,15 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
                 });
               }
             }
-            if (!semanticAttempted) {
+            if (typedEnabled && !isChildProcess()) {
+              try{
+                const manager=ctx?.sessionManager;
+                const turn=identity.identity_quality==="observed_session_id"&&manager?.getSessionId?.()===captureSessionId?resolvePersistedSemanticUserTurn(manager,msg):null;
+                const result=turn?enqueueTypedReview(state.root,{sessionId:captureSessionId,turnId:turn.turnId,text:turn.text},resolveProjectIdentity(state.sessionCwd).project_id,dependencies.nowIso()):"held";
+                if((result==="held"||result==="full")&&ctx?.hasUI)ctx.ui.notify("Typed review source "+result+"; no legacy capture fallback.","warning");
+              }catch{if(ctx?.hasUI)ctx.ui.notify("Typed review enqueue failed; no legacy capture fallback.","warning");}
+            }
+            if (!typedSession && !semanticAttempted) {
               // Without an explicitly authorized model or a real persisted
               // Pi entry ID, retain the legacy inbox route for manual review.
               // Generic v1 auto-curation is disabled below in semantic mode.
@@ -532,6 +565,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
           }
         }
       }
+      kickReview(ctx);
       if (!sawObservableOutcome && loadConfig(state.root).reinforcement.neutralExposureEnabled) {
         try {
           const selected = JSON.parse((await import("node:fs")).readFileSync(ensureMemoryDirs(state.root).runtime.selected, "utf-8")) as import("./types").MemoryRecord[];
@@ -545,6 +579,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       }
     },
     sessionShutdown: async (event: any) => {
+      reviewEpoch++;
       // Clear all timers and watchers
       if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
       if (state.syncDebounce) { clearTimeout(state.syncDebounce); state.syncDebounce = null; }
@@ -560,7 +595,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       const consolidationModel = dependencies.resolveConsolidationModel(state.lastObservedModel);
       let consolidationResult: ConsolidationResult | null = null;
 
-      if (state.pendingUserMessages.length >= 3) {
+      if (!typedSession && !typedReviewEnabled(state.root) && state.pendingUserMessages.length >= 3) {
         consolidationResult = await runConsolidation(
           state.root, state.pendingUserMessages, state.pendingAssistantMessages,
           todayString(), state.sessionCwd, pi, consolidationModel.model,
@@ -592,7 +627,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       // Guarded semantic mode only applies its own source-bound operation
       // at agentEnd. Never let generic v1 recurrence/bulk auto curation
       // authorize a semantic turn through the legacy evidence floor.
-      if (autoCurate !== "off" && cfg.curator.semanticAuto === "off") {
+      if (autoCurate !== "off" && cfg.curator.semanticAuto === "off" && !typedSession && !typedReviewEnabled(state.root)) {
         try {
           const vaultPath = cfg.vault.path ?? process.env.PI_VAULT_PATH;
           const patch = curateInbox(state.root, { now: dependencies.nowIso(), mode: "auto", vaultPath, governanceMode: cfg.governance.mode });

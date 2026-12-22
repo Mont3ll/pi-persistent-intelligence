@@ -127,6 +127,6 @@ export function buildSessionSearchTools(root: string, store: SessionStore) {
 
 // ─── Today's session summary for context injection ────────────────────
 
-export function buildSessionContextBlock(store: SessionStore, today: string): string {
-  return store.getTodaySummary(today, 3);
+export function buildSessionContextBlock(store: SessionStore, today: string, cwd?: string): string {
+  return store.getTodaySummary(today, 3, cwd);
 }

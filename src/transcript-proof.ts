@@ -299,6 +299,23 @@ function inspectedTranscript(
   return { sessionId: expectedSessionId, cwd: session.cwd as string, userTurns };
 }
 
+/** Resolve a queued source without accepting candidate paths, raw queued text,
+ * or a persisted verification flag. This is read-only, not promotion proof. */
+export function resolveQueuedSemanticTurn(source: {sessionId:string;turnId:string;sourceHash:string;projectId:string}, options:TranscriptProofOptions = {}): import("./semantic-assessment").OriginalTurn | null {
+  try {
+    const roots=trustedRealRoots(options);
+    const files=(options.discoveryIndex ?? createTranscriptDiscoveryIndex(options)).bySessionId.get(source.sessionId) ?? [];
+    if(files.length!==1 || !trustedTranscriptPath(files[0]!,roots))return null;
+    const transcript=inspectedTranscript(files[0]!,source.sessionId);
+    if(!transcript || resolveProjectIdentity(resolve(transcript.cwd)).project_id!==source.projectId)return null;
+    const turns=transcript.userTurns.filter(t=>t.turnId===source.turnId);
+    if(turns.length!==1)return null;
+    const text=turns[0]!.text;
+    if(!text || text.length>32000 || exactHash(text)!==source.sourceHash || shouldBlockPersistence(scanSecrets(text)))return null;
+    return {sessionId:source.sessionId,turnId:source.turnId,text};
+  }catch{return null;}
+}
+
 /**
  * Proof is recomputed against source-of-record session JSONL, not accepted
  * from a mutable source_transcript_verified flag or candidate-provided path.

@@ -31,6 +31,7 @@ describe("public command registry contract", () => {
     } as any);
 
     expect(names).toEqual([
+      "memory-semantic-queue",
       "memory-history",
       "memory-doctor",
       "memory-health-audit",

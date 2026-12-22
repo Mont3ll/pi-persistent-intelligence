@@ -12,6 +12,10 @@ import { createReinforcementCommands } from "./src/commands/reinforcement";
 import { createSessionCommands } from "./src/commands/sessions";
 import type { CommandDefinition, CommandUiContext } from "./src/commands/types";
 import { createLifecycleHandlers, type LifecycleState } from "./src/lifecycle";
+import {typedReviewStatus,drainTypedReview,acknowledgeInterruptedTypedReview,discardPendingTypedReview} from "./src/semantic-review-queue";
+import {configuredTypedReviewAdapter} from "./src/semantic-host-capture";
+import {resolveProjectIdentity} from "./src/profile";
+import {isChildProcess} from "./src/sessions/store";
 
 type ToolResult = { content: Array<{ type: "text"; text: string }>; details: unknown };
 type UiContext = CommandUiContext;
@@ -126,6 +130,28 @@ export default function persistentIntelligence(pi: ExtensionAPI) {
   pi.on("before_agent_start", lifecycleHandlers.beforeAgentStart);
   pi.on("agent_end", lifecycleHandlers.agentEnd);
   pi.on("session_shutdown", lifecycleHandlers.sessionShutdown);
+
+  pi.registerCommand("memory-semantic-queue",{
+    description:"Inspect typed review queue; drain one pending assessment; acknowledge an interrupted reservation after stopping prior workers.",
+    async handler(args,ctx){
+      try{
+        const words=args.trim().split(/\s+/),action=words[0]||"status";
+        if(action==="status"&&(words.length===1||(words.length===2&&/^\d{1,5}$/.test(words[1]!)))){ctx.ui.notify(JSON.stringify(typedReviewStatus(root,Number(words[1]??0)),null,2),"info");return;}
+        if(isChildProcess()){ctx.ui.notify("Typed review queue command unavailable in child process.","warning");return;}
+        if(action==="discard"&&words.length===2){ctx.ui.notify(discardPendingTypedReview(root,words[1]!)?"Pending source held; no assessment sent.":"No matching pending source.","info");return;}
+        if(action==="acknowledge"&&words.length===3&&words[2]==="--workers-stopped"){
+          ctx.ui.notify(acknowledgeInterruptedTypedReview(root,words[1]!)?"Interrupted reservation held; no retry or refund.":"No matching started reservation.","info");return;
+        }
+        if(action==="drain"&&words.length===1){
+          const capturedRoot=root,projectId=resolveProjectIdentity(ctx.cwd).project_id,approved=configuredTypedReviewAdapter(capturedRoot,projectId);
+          if(!approved){ctx.ui.notify("Typed review requires explicit project/provider/data approval.","warning");return;}
+          const result=await drainTypedReview({root:capturedRoot,projectId,now:nowIso,adapter:approved.adapter,stillApproved:()=>root===capturedRoot&&approved.stillApproved()});
+          ctx.ui.notify("Typed review queue: "+result,"info");return;
+        }
+        ctx.ui.notify("Usage: /memory-semantic-queue status [offset] | drain | discard <id> | acknowledge <id> --workers-stopped","warning");
+      }catch{ctx.ui.notify("Typed review queue unavailable; inspect local store.","warning");}
+    },
+  });
 
   // ─── Core memory tools ───────────────────────────────────────────────
 

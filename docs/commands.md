@@ -60,6 +60,19 @@ Use `--plain` for text output or `--json` for machine-readable output on command
 | `/meta-consolidation [--handoff]` | Propose L1 patterns from stable L2 clusters; review-only and never auto-applied. |
 | `/memory-handoff [--goal <goal>]` | Generate a handoff snapshot of current active memory state. |
 
+## Experimental typed review queue
+
+The queue command is registered even when queued typed review is disabled (the default), so the owner can inspect or reconcile existing work without enabling automatic processing. It is not an opt-in or a canonical promotion command. See [R4 queued typed review](wiki/r4-queued-typed-review.md) for separate configuration, approval and recovery requirements.
+
+| Command | Description |
+|---|---|
+| `/memory-semantic-queue status [offset]` | Inspect counts, attempt cap, and up to 100 job IDs with states and reasons per page; no raw source text or transcript paths. Omit the subcommand for status. |
+| `/memory-semantic-queue drain` | In a primary interactive host, process at most one admitted pending assessment in the currently approved project. Requires explicit project, store, provider and data-transmission approval; respects the persistent attempt cap and review-only materialization. |
+| `/memory-semantic-queue discard <id>` | Hold an unstarted pending job without dispatching an assessment. |
+| `/memory-semantic-queue acknowledge <id> --workers-stopped` | Hold an interrupted started reservation only after the owner has stopped prior workers/children and the recorded PID is demonstrably absent. No retry or refund. |
+
+Mutation and drain subcommands are unavailable in child processes. Drain results describe the bounded invocation, not the entire backlog: use status for persisted job states. An interrupted reservation is never automatically resent. No subcommand directly promotes typed candidates into canonical memory.
+
 ## Evidence, diagnostics, and review commands
 
 | Command | Description |
