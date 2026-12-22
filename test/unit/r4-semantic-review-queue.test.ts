@@ -175,3 +175,48 @@ test("multiple oversized jobs in the same bounded scan report held",async()=>{
   expect(await drainTypedReview(f.opts())).toBe("idle");
  }finally{f.close();}
 });
+
+import { promoteHybridProjectFact } from "../../src/semantic-fact-promote";
+for (const scenario of ["agree", "instruction", "revoked", "wrong-project", "default-policy"]) {
+  test("project fact promotion: " + scenario, async () => {
+    const f = fixture();
+    try {
+      const source = f.turn("fact-only", fact);
+      f.transcript([source]);
+      expect(f.enqueue(source)).toBe("queued");
+      expect(await drainTypedReview(f.opts())).toBe("complete");
+      const candidateId = listCandidates(f.root)[0]!.id;
+      if (scenario !== "default-policy") {
+        const config = JSON.parse(readFileSync(f.paths.config, "utf8"));
+        config.curator.autoCurate = "all-eligible";
+        config.curator.minEvidenceCount = 1;
+        writeFileSync(f.paths.config, JSON.stringify(config));
+      }
+      let allowed = true, calls = 0;
+      const run = () => promoteHybridProjectFact({
+        root: f.root, candidateId, now: now(), projectId: scenario === "wrong-project" ? "other" : f.projectId,
+        trustedTranscriptOptions: { trustedSessionDirs: [f.sessions] }, approveProjectFact: () => allowed,
+        primary: { async assess(req) { calls++; return proposal(req); } },
+        confirmation: { async assess(req) {
+          calls++;
+          if (scenario === "revoked") allowed = false;
+          const response = proposal(req);
+          if (scenario === "instruction") response.propositions[0]!.kind = "instruction";
+          return response;
+        } },
+        canonical: { async assess() { throw Error("expected empty context"); } },
+      });
+      const result = await run();
+      const ok = scenario === "agree";
+      expect(calls).toBe(["wrong-project", "default-policy"].includes(scenario) ? 0 : 2);
+      expect(result.applied_ops).toBe(ok ? 1 : 0);
+      if (ok) {
+        expect(loadActiveRecords(f.root)[0]).toMatchObject({ statement: fact, memory_kind: "fact", authority_plane: "belief" });
+        expect((await run()).applied_ops).toBe(0);
+        expect(calls).toBe(2);
+      }
+      expect(loadActiveRecords(f.root)).toHaveLength(ok ? 1 : 0);
+      expect(readCanonicalGeneration(f.root)).toBe(ok ? 1 : 0);
+    } finally { f.close(); }
+  });
+}
