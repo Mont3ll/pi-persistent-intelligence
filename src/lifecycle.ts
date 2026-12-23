@@ -86,23 +86,29 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
   // extension lifetime; normal candidate/evidence replays remain idempotent.
   const semanticTurnsSeen = new Set<string>();
   let reviewEpoch=0, reviewRunning=false, typedSession=false;
+  // Epochs invalidate existing work. A closed session also rejects new events
+  // that would otherwise capture the post-shutdown epoch as if it were live.
+  let sessionClosed=false;
+  const live=(epoch:number)=>!sessionClosed && epoch===reviewEpoch;
   function boundHost(){
+    if(sessionClosed)return;
     const host=dependencies.syntheticPromotion;
     if(!host || isChildProcess()) return;
     const worker=host.worker, epoch=reviewEpoch;
     const {root,projectId}=worker;
-    const active=()=>reviewEpoch===epoch && dependencies.syntheticPromotion===host
+    const active=()=>live(epoch) && dependencies.syntheticPromotion===host
       && state.root===root && resolveProjectIdentity(state.sessionCwd).project_id===projectId
       && (worker.lane==="fact" ? typedReviewEnabled(root) : !typedSession);
     if(!active()) return;
     return {...host,worker:{...worker,approved:()=>active() && worker.approved()===true}};
   }
   let syntheticTail=Promise.resolve();
-  function kickReview(ctx?:CommandUiContext){
+  function kickReview(ctx:CommandUiContext|undefined, originatingEpoch:number){
+    if(!live(originatingEpoch))return;
     if(dependencies.syntheticPromotion){
       const epoch=reviewEpoch;
       syntheticTail=syntheticTail.then(async()=>{
-        if(epoch!==reviewEpoch)return;
+        if(!live(epoch))return;
         const host=boundHost();
         if(!host)return;
         const result=await runSyntheticPromotionCheckpoint(host,dependencies.nowIso);
@@ -120,7 +126,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
     // Do not await a provider in an interactive lifecycle callback. The
     // bounded transcript lookup is still synchronous local work.
     void Promise.resolve().then(()=>drainTypedReview({root,projectId,now:dependencies.nowIso,adapter:configured.adapter,
-      stillApproved:()=>reviewEpoch===epoch&&state.root===root&&resolveProjectIdentity(state.sessionCwd).project_id===projectId&&configured.stillApproved()})).then(result=>{
+      stillApproved:()=>live(epoch)&&state.root===root&&resolveProjectIdentity(state.sessionCwd).project_id===projectId&&configured.stillApproved()})).then(result=>{
       if(reviewEpoch===epoch&&ctx?.hasUI){
         const status=typedReviewStatus(root);
         ctx.ui.notify("Typed review queue: "+result+"; reserved "+status.reserved+"/"+status.limit+". /memory-semantic-queue","info");
@@ -129,7 +135,8 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
   }
   return {
     sessionStart: async (_event: any, ctx: CommandUiContext) => {
-      reviewEpoch++;
+      const eventEpoch=++reviewEpoch;
+      sessionClosed=false;
       semanticTurnsSeen.clear();
       // Resolve state.root from cwd settings.json (localPath cascade)
       const newRoot = resolveRoot(ctx.cwd);
@@ -148,6 +155,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       typedSession=typedReviewEnabled(state.root);
       state.inboxOverlayShown = false;  // reset per session
       await setupQmd(state.root);
+      if(!live(eventEpoch))return;
 
       // ── Session index sync ────────────────────────────────────────────
       try {
@@ -277,6 +285,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
         // File-watch for instant detection of new session files
         try {
           const { homedir } = await import("node:os");
+          if(!live(eventEpoch))return;
           const sessDirs = [join(homedir(), ".pi", "agent", "sessions")];
           for (const dir of sessDirs) {
             try {
@@ -309,8 +318,9 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
         }, SESSION_SYNC_INTERVAL_MS);
       }
 
+      if(!live(eventEpoch))return;
       if (ctx.hasUI) ctx.ui.notify("Persistent Intelligence ready", "info");
-      kickReview(ctx);
+      kickReview(ctx,eventEpoch);
 
       // ── Version update check ──────────────────────────────────────────
       // Check npm registry for a newer version once per session, non-blocking.
@@ -485,6 +495,8 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       };
     },
     agentEnd: async (event: any, ctx?: CommandUiContext & { sessionManager?: SemanticSessionManager }) => {
+      if(sessionClosed)return;
+      const eventEpoch=reviewEpoch;
       let sawObservableOutcome = false;
       const eventMessages = (event.messages as any[]) ?? [];
       const captureActions = actionsFromAgentMessages(eventMessages, state.sessionCwd);
@@ -495,6 +507,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       const semanticEnabled = !dependencies.syntheticPromotion && !typedSession && loadConfig(state.root).curator.semanticAuto === "guarded-project";
       const semanticAdapter = semanticEnabled ? configuredSemanticAutoAdapter() : null;
       for (const [messageIndex, msg] of eventMessages.entries()) {
+        if(!live(eventEpoch))return;
         if (msg.role === "user" && !msg.customType) {
           const text = dependencies.extractText(msg.content);
           if (text.trim() && !isSyntheticCaptureContext(text)) {
@@ -602,7 +615,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
           }
         }
       }
-      kickReview(ctx);
+      kickReview(ctx,eventEpoch);
       if (!sawObservableOutcome && loadConfig(state.root).reinforcement.neutralExposureEnabled) {
         try {
           const selected = JSON.parse((await import("node:fs")).readFileSync(ensureMemoryDirs(state.root).runtime.selected, "utf-8")) as import("./types").MemoryRecord[];
@@ -616,6 +629,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       }
     },
     sessionShutdown: async (event: any) => {
+      sessionClosed=true;
       reviewEpoch++;
       // Clear all timers and watchers
       if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
