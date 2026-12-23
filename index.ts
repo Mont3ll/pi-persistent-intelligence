@@ -12,7 +12,7 @@ import { createReinforcementCommands } from "./src/commands/reinforcement";
 import { createSessionCommands } from "./src/commands/sessions";
 import type { CommandDefinition, CommandUiContext } from "./src/commands/types";
 import { createLifecycleHandlers, type LifecycleState } from "./src/lifecycle";
-import {promotionStatus,typedReviewStatus,drainTypedReview,acknowledgeInterruptedTypedReview,discardPendingTypedReview} from "./src/semantic-review-queue";
+import {promotionPreflight,promotionStatus,typedReviewStatus,drainTypedReview,acknowledgeInterruptedTypedReview,discardPendingTypedReview} from "./src/semantic-review-queue";
 import {configuredTypedReviewAdapter} from "./src/semantic-host-capture";
 import {resolveProjectIdentity} from "./src/profile";
 import {isChildProcess} from "./src/sessions/store";
@@ -139,6 +139,10 @@ export default function persistentIntelligence(pi: ExtensionAPI) {
         if(action==="status"&&(words.length===1||(words.length===2&&/^\d{1,5}$/.test(words[1]!)))){ctx.ui.notify(JSON.stringify(typedReviewStatus(root,Number(words[1]??0)),null,2),"info");return;}
         if(action==="promotion-status"&&(words.length===1||(words.length===2&&/^\d{1,5}$/.test(words[1]!)))){ctx.ui.notify(JSON.stringify(promotionStatus(root,Number(words[1]??0)),null,2),"info");return;}
         if(isChildProcess()){ctx.ui.notify("Typed review queue command unavailable in child process.","warning");return;}
+        if(action==="promotion-preflight" && words.length===1){
+          const result=promotionPreflight(root,resolveProjectIdentity(ctx.cwd).project_id);
+          ctx.ui.notify(JSON.stringify(result),"info");return;
+        }
         if(action==="discard"&&words.length===2){ctx.ui.notify(discardPendingTypedReview(root,words[1]!)?"Pending source held; no assessment sent.":"No matching pending source.","info");return;}
         if(action==="acknowledge"&&words.length===3&&words[2]==="--workers-stopped"){
           ctx.ui.notify(acknowledgeInterruptedTypedReview(root,words[1]!)?"Interrupted reservation held; no retry or refund.":"No matching started reservation.","info");return;
@@ -149,7 +153,7 @@ export default function persistentIntelligence(pi: ExtensionAPI) {
           const result=await drainTypedReview({root:capturedRoot,projectId,now:nowIso,adapter:approved.adapter,stillApproved:()=>root===capturedRoot&&approved.stillApproved()});
           ctx.ui.notify("Typed review queue: "+result,"info");return;
         }
-        ctx.ui.notify("Usage: /memory-semantic-queue status [offset] | promotion-status [offset] | drain | discard <id> | acknowledge <id> --workers-stopped","warning");
+        ctx.ui.notify("Usage: /memory-semantic-queue status [offset] | promotion-status [offset] | promotion-preflight | drain | discard <id> | acknowledge <id> --workers-stopped","warning");
       }catch{ctx.ui.notify("Typed review queue unavailable; inspect local store.","warning");}
     },
   });

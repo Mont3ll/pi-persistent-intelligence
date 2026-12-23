@@ -183,6 +183,9 @@ async function processReview(options:DrainOptions, bridge?:{worker:PromotionWork
     if(bridge && state==="complete" && result.created===1 && !result.held){
       const id=semanticCandidateId(job.sessionId,job.turnId,job.sourceHash,0,fresh.text.length,projectId);
       bridge.admission=admitPromotion(bridge.worker,id,db);
+      if(["budget_mismatch","full","disabled","held"].includes(bridge.admission)){
+        db.query("UPDATE jobs SET reason=? WHERE id=?").run("promotion_"+bridge.admission,job.id);
+      }
     }
     return state;
    }),false)??"held";
@@ -456,4 +459,33 @@ export async function runSyntheticPromotionCheckpoint(
   if (!permitted(w)) return "disabled";
   const promotion = promotionStatus(w.root).cap ? await drainPromotion(w) : "idle";
   return "review="+review+" admission="+admission+" promotion="+promotion;
+}
+
+import { inspectPromotionPolicy } from "./semantic-promotion-policy";
+
+/** Inspect existing counters without creating a queue or migrating its schema. */
+export function promotionPreflight(root:string, project:string) {
+  const store=factStoreIdentity(root);
+  const env=process.env;
+  return inspectPromotionPolicy(env.PI_R4_PROMOTION_POLICY,store ? digest(store) : "",project,{
+    provider:env.PI_R4_PI_PROVIDER, model:env.PI_R4_PI_MODEL,
+    destination:env.PI_R4_TYPED_DESTINATION, retention:env.PI_R4_TYPED_RETENTION,
+  },lane=>{
+    const eligible=eligibleMode(root,lane);
+    const reviewLimit=lane==="fact"?limit(root):0;
+    const dir=queuePath(root), file=join(dir,"queue.sqlite");
+    if(!Database)throw Error("queue_unavailable");
+    if(!existsSync(dir))return {eligible,reviewLimit,cap:0,reserved:0,reviewReserved:0};
+    privateNode(dir,true);
+    if(realpathSync(dir)!==join(realpathSync(root),"runtime","semantic-review-v1"))throw Error("queue_path");
+    privateNode(file,false);
+    if(["-wal","-shm","-journal"].some(ext=>existsSync(file+ext)))throw Error("queue_busy");
+    const db=new Database(file,{readonly:true});
+    try{
+      db.exec("BEGIN");
+      const tables=(db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('promotions','promotion_budget','promotion_calls')").all()).length;
+      if(tables!==0 && tables!==3)throw Error("queue_schema");
+      return {eligible,reviewLimit,cap:tables?promotionCap(db):0,reserved:tables?promotionUsage(db):0,reviewReserved:used(db)};
+    }finally{db.close();}
+  });
 }
