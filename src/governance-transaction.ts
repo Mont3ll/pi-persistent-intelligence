@@ -117,6 +117,13 @@ function snapshotPrivacyManifests(root: string, workspace: string): void {
   }
 }
 
+// The live SQLite queue has independent reservations and private modes.
+// Never snapshot it or publish it back, even from pre-existing recovery workspaces.
+function runtimeChildren(dir: string): string[] {
+  if (!lstatSync(dir).isDirectory()) throw new Error("invalid runtime directory");
+  return readdirSync(dir).filter(name => name !== "semantic-review-v1");
+}
+
 function cloneLiveStore(root: string, transactionId: string, privacyManifestSnapshot = false): string {
   ensureMemoryDirs(root);
   const workspace = transactionWorkspacePath(root, transactionId);
@@ -124,6 +131,14 @@ function cloneLiveStore(root: string, transactionId: string, privacyManifestSnap
   mkdirSync(workspace, { recursive: true });
   for (const entry of WORKSPACE_ENTRIES) {
     const source = join(root, entry);
+    if (entry === "runtime") {
+      const target = join(workspace, entry);
+      mkdirSync(target, { recursive: true });
+      for (const name of runtimeChildren(source)) {
+        cpSync(join(source, name), join(target, name), { recursive: true, force: true });
+      }
+      continue;
+    }
     if (existsSync(source)) cpSync(source, join(workspace, entry), { recursive: true, force: true });
   }
   try {
@@ -298,7 +313,24 @@ function publishPrivacyManifestRedactions(root: string, workspace: string, expec
   }
 }
 function publishEntry(root: string, workspace: string, entry: string): void { const source = join(workspace, entry); if (!existsSync(source)) return; const destination = join(root, entry); const staged = `${destination}.tx-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`; rmSync(staged, { recursive: true, force: true }); cpSync(source, staged, { recursive: true, force: true }); rmSync(destination, { recursive: true, force: true }); renameSync(staged, destination); }
-function publishEntries(root: string, workspace: string, entries: readonly string[]): void { for (const entry of entries) publishEntry(root, workspace, entry); }
+function publishEntries(root: string, workspace: string, entries: readonly string[]): void {
+  for (const entry of entries) {
+    if (entry !== "runtime") {
+      publishEntry(root, workspace, entry);
+      continue;
+    }
+    const source = join(workspace, entry);
+    if (!existsSync(source)) continue;
+    const destination = join(root, entry);
+    mkdirSync(destination, { recursive: true });
+    const staged = new Set(runtimeChildren(source));
+    const previous = runtimeChildren(destination);
+    for (const name of staged) publishEntry(destination, source, name);
+    for (const name of previous) {
+      if (!staged.has(name)) rmSync(join(destination, name), { recursive: true, force: true });
+    }
+  }
+}
 export function publishTransactionWorkspace(root: string, transactionId: string, expectedCommitment?: PrivacyManifestSnapshotCommitment): void { const workspace = transactionWorkspacePath(root, transactionId); if (!existsSync(workspace)) throw new GovernanceRecoveryBlockedError(`Missing transaction workspace for ${transactionId}`); publishPrivacyManifestRedactions(root, workspace, expectedCommitment); publishEntries(root, workspace, [...CANONICAL_ENTRIES, ...AUXILIARY_ENTRIES]); }
 
 /**

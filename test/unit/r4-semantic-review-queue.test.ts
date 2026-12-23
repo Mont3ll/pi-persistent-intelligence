@@ -1,5 +1,5 @@
 import {expect,test} from "bun:test";
-import {mkdtempSync,mkdirSync,writeFileSync,rmSync,readFileSync,existsSync} from "node:fs";
+import {lstatSync,mkdtempSync,mkdirSync,writeFileSync,rmSync,readFileSync,existsSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {defaultConfig} from "../../src/config";
@@ -263,12 +263,20 @@ for (const scenario of ["fact","budget","instruction","revoked","busy"]) {
       expect(enqueuePromotion(worker,input)).toBe("queued");
       expect(enqueuePromotion(worker,input)).toBe("existing");
       expect(await drainPromotion({...worker,maxAssessments:9})).toBe("budget_mismatch");
+      const queueDir=join(f.paths.runtime.dir,"semantic-review-v1");
+      const queueIdentity=()=>[queueDir,join(queueDir,"queue.sqlite")].map(path=>{
+        const s=lstatSync(path);
+        return {dev:s.dev,ino:s.ino,mode:s.mode&0o777};
+      });
+      const before=queueIdentity();
+      expect(before.map(s=>s.mode)).toEqual([0o700,0o600]);
       const running=drainPromotion(worker);
       if(scenario==="busy") {
         try { expect(await drainPromotion(worker)).toBe("busy"); } finally { release(); }
       }
       const ok=scenario!=="revoked"&&scenario!=="budget";
       expect(await running).toBe(ok?"applied":"held");
+      expect(queueIdentity()).toEqual(before);
       expect(calls).toBe(rule?4:ok?2:1);
       const status=promotionStatus(f.root);
       expect(status.reserved).toBe(calls);
