@@ -54,3 +54,21 @@ does not attest adapter identity or provide atomic external revocation.
 Preflight checks remaining capacity for new work. The binding checks configured
 limits while the queue enforces consumption at reservation. A pending promotion
 can therefore resume after the review limit has been reached.
+
+## Offline transport qualification
+
+Instead of syntheticPromotion, an isolated createLifecycleHandlers harness can
+supply syntheticTransport (see src/semantic-promotion-transport.ts). This always
+requires the session policy. Supplying both dependencies is an error. The normal
+entry point supplies neither. Use a trusted local fixture with network denied.
+The injected exchange is trusted code, not a sandbox or an attested endpoint.
+
+Provide worker settings and independent approval, a target matching all four
+declared provider settings, timeoutMs (1–20000), approveCanonicalContext and
+exchange(stage, json, signal). Return one JSON string for the existing scorer.
+Stages are review, primary, confirmation, guarded and canonical. A canonical
+request requires separate affirmative consent. Limits in UTF-8 bytes are 36000
+for semantic requests, 48000 for canonical requests and 16000 for responses.
+The response limit applies after the exchange returns. The timeout signals
+cancellation and stops waiting. The exchange must cooperate to stop its own work.
+A reserved assessment is never refunded on failure. No retries or fallback.

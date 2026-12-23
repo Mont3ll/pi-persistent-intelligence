@@ -1,3 +1,4 @@
+import {transportHost,type SyntheticTransport} from "./semantic-promotion-transport";
 import { Type } from "@sinclair/typebox";
 import { readFileSync, watch as fsWatch } from "node:fs";
 import { join } from "node:path";
@@ -74,6 +75,7 @@ export function buildApplyReceiptNotification(applied: MemoryPatch, selectedOpId
 type LifecycleDependencies = {
   /** Only supplied by isolated synthetic hosts. The extension entry point omits this. */
   syntheticPromotion?: SyntheticHostPromotion;
+  syntheticTransport?: SyntheticTransport;
   requireSyntheticPolicy?: boolean;
   nowIso(): string;
   extractText(content: unknown): string;
@@ -83,6 +85,14 @@ type LifecycleDependencies = {
 };
 
 export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState, dependencies: LifecycleDependencies) {
+  const supplied=dependencies.syntheticTransport;
+  const transport=supplied && Object.freeze({...supplied,worker:Object.freeze({...supplied.worker}),
+    target:Object.freeze({...supplied.target})});
+  if(transport){
+    if(dependencies.syntheticPromotion)throw Error("ambiguous_synthetic_host");
+    dependencies={...dependencies,requireSyntheticPolicy:true,
+      syntheticPromotion:transportHost(transport)};
+  }
   // No repeated provider calls for the same persisted message in one
   // extension lifetime; normal candidate/evidence replays remain idempotent.
   const semanticTurnsSeen = new Set<string>();
@@ -104,6 +114,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       && (worker.lane==="fact" ? typedReviewEnabled(root) : !typedSession);
     if(!active()) return;
     const check=sessionPolicy;
+    if(transport)return transportHost(transport,()=>active() && check());
     return {...host,worker:{...worker,approved:()=>active() && worker.approved()===true && check()}};
   }
   let syntheticTail=Promise.resolve();
