@@ -25,7 +25,7 @@ import { actionsFromAgentMessages } from "./capture-activity";
 import { processCaptureTurn } from "./capture-coordinator";
 import { promoteSemanticTurnAutomatically } from "./semantic-auto-promote";
 import { configuredSemanticAutoAdapter, configuredTypedReviewAdapter, resolvePersistedSemanticUserTurn, type SemanticSessionManager } from "./semantic-host-capture";
-import {type SyntheticHostPromotion,runSyntheticPromotionCheckpoint,enqueueSyntheticHostTurn,typedReviewEnabled,enqueueTypedReview,drainTypedReview,typedReviewStatus} from "./semantic-review-queue";
+import {bindSyntheticSessionPolicy,type SyntheticHostPromotion,runSyntheticPromotionCheckpoint,enqueueSyntheticHostTurn,typedReviewEnabled,enqueueTypedReview,drainTypedReview,typedReviewStatus} from "./semantic-review-queue";
 import { resolveProjectIdentity } from "./profile";
 import { isSyntheticCaptureContext } from "./capture-intent";
 import { resolveCaptureSessionIdentity } from "./capture-provenance";
@@ -74,6 +74,7 @@ export function buildApplyReceiptNotification(applied: MemoryPatch, selectedOpId
 type LifecycleDependencies = {
   /** Only supplied by isolated synthetic hosts. The extension entry point omits this. */
   syntheticPromotion?: SyntheticHostPromotion;
+  requireSyntheticPolicy?: boolean;
   nowIso(): string;
   extractText(content: unknown): string;
   extractMessageModel(message: any): string | null;
@@ -88,6 +89,8 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
   let reviewEpoch=0, reviewRunning=false, typedSession=false;
   // Epochs invalidate existing work. A closed session also rejects new events
   // that would otherwise capture the post-shutdown epoch as if it were live.
+  const requirePolicy=dependencies.requireSyntheticPolicy===true;
+  let sessionPolicy:()=>boolean=()=>!requirePolicy;
   let sessionClosed=false;
   const live=(epoch:number)=>!sessionClosed && epoch===reviewEpoch;
   function boundHost(){
@@ -100,7 +103,8 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       && state.root===root && resolveProjectIdentity(state.sessionCwd).project_id===projectId
       && (worker.lane==="fact" ? typedReviewEnabled(root) : !typedSession);
     if(!active()) return;
-    return {...host,worker:{...worker,approved:()=>active() && worker.approved()===true}};
+    const check=sessionPolicy;
+    return {...host,worker:{...worker,approved:()=>active() && worker.approved()===true && check()}};
   }
   let syntheticTail=Promise.resolve();
   function kickReview(ctx:CommandUiContext|undefined, originatingEpoch:number){
@@ -137,6 +141,14 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
     sessionStart: async (_event: any, ctx: CommandUiContext) => {
       const eventEpoch=++reviewEpoch;
       sessionClosed=false;
+      sessionPolicy=()=>!requirePolicy;
+      if(requirePolicy){
+        const worker=dependencies.syntheticPromotion?.worker;
+        if(worker && !isChildProcess()){
+          const bound=bindSyntheticSessionPolicy(worker);
+          sessionPolicy=()=>dependencies.syntheticPromotion?.worker===worker && bound();
+        }
+      }
       semanticTurnsSeen.clear();
       // Resolve state.root from cwd settings.json (localPath cascade)
       const newRoot = resolveRoot(ctx.cwd);
@@ -630,6 +642,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
     },
     sessionShutdown: async (event: any) => {
       sessionClosed=true;
+      sessionPolicy=()=>false;
       reviewEpoch++;
       // Clear all timers and watchers
       if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }

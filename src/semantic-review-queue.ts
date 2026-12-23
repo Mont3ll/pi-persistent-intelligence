@@ -461,16 +461,29 @@ export async function runSyntheticPromotionCheckpoint(
   return "review="+review+" admission="+admission+" promotion="+promotion;
 }
 
-import { inspectPromotionPolicy } from "./semantic-promotion-policy";
+import { bindSyntheticPolicy, inspectPromotionPolicy } from "./semantic-promotion-policy";
+
+function declaredSettings(){
+  return {provider:process.env.PI_R4_PI_PROVIDER,model:process.env.PI_R4_PI_MODEL,
+    destination:process.env.PI_R4_TYPED_DESTINATION,retention:process.env.PI_R4_TYPED_RETENTION};
+}
+
+// Never open a second queue connection during admission. Reservations stay in
+// the existing SQLite transactions, including the last permitted assessment.
+export function bindSyntheticSessionPolicy(w:PromotionWorker){
+  return bindSyntheticPolicy(()=>{
+    const store=factStoreIdentity(w.root);
+    return {raw:process.env.PI_R4_PROMOTION_POLICY,store:store?digest(store):"",
+      project:w.projectId,settings:declaredSettings(),lane:w.lane,cap:w.maxAssessments,
+      reviewLimit:w.lane==="fact"?limit(w.root):0};
+  });
+}
 
 /** Inspect existing counters without creating a queue or migrating its schema. */
 export function promotionPreflight(root:string, project:string) {
   const store=factStoreIdentity(root);
   const env=process.env;
-  return inspectPromotionPolicy(env.PI_R4_PROMOTION_POLICY,store ? digest(store) : "",project,{
-    provider:env.PI_R4_PI_PROVIDER, model:env.PI_R4_PI_MODEL,
-    destination:env.PI_R4_TYPED_DESTINATION, retention:env.PI_R4_TYPED_RETENTION,
-  },lane=>{
+  return inspectPromotionPolicy(env.PI_R4_PROMOTION_POLICY,store ? digest(store) : "",project,declaredSettings(),lane=>{
     const eligible=eligibleMode(root,lane);
     const reviewLimit=lane==="fact"?limit(root):0;
     const dir=queuePath(root), file=join(dir,"queue.sqlite");

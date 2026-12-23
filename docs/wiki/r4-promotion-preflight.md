@@ -37,3 +37,20 @@ Review status preserves promotion_budget_mismatch, promotion_full,
 promotion_disabled or promotion_held if a new candidate completed review but
 the automatic handoff returned that disposition. Inspect the inbox for manual
 review. Completed reviews are not swept or automatically resent.
+
+## Synthetic lifecycle verification
+
+An isolated harness may pass requireSyntheticPolicy: true alongside the
+syntheticPromotion dependency to createLifecycleHandlers. This adds a veto to
+the worker's existing approval. The extension entry point supplies neither.
+Use only isolated synthetic adapters. No real provider is selected by this flag.
+
+At sessionStart the handler binds the exact declaration string to the worker's
+store, project, lane, cap, review limit and declared settings. Missing or invalid
+initial settings, expiry or an observed mismatch close this binding until a new
+sessionStart. Changes between observations are not detectable. The declaration
+does not attest adapter identity or provide atomic external revocation.
+
+Preflight checks remaining capacity for new work. The binding checks configured
+limits while the queue enforces consumption at reservation. A pending promotion
+can therefore resume after the review limit has been reached.
