@@ -1,5 +1,5 @@
 import {expect,test} from "bun:test";
-import {lstatSync,mkdtempSync,mkdirSync,writeFileSync,rmSync,readFileSync,existsSync} from "node:fs";
+import {readdirSync,lstatSync,mkdtempSync,mkdirSync,writeFileSync,rmSync,readFileSync,existsSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {defaultConfig} from "../../src/config";
@@ -222,11 +222,13 @@ for (const scenario of ["agree", "instruction", "revoked", "wrong-project", "def
 }
 
 import { enqueuePromotion, drainPromotion, promotionStatus, type PromotionWorker } from "../../src/semantic-review-queue";
-for (const scenario of ["fact","budget","instruction","revoked","busy"]) {
+for (const scenario of ["fact","budget","instruction","revoked","busy","late_fact","late_instruction","late_error"]) {
   test("durable promotion worker: "+scenario,async()=>{
     const f=fixture();
     try {
-      const rule=scenario==="instruction";
+      const rule=scenario==="instruction"||scenario==="late_instruction";
+      const late=scenario.startsWith("late_");
+      let stagedId="";
       const turn=f.turn("promotion",rule?instruction:fact);
       f.transcript([turn]);
       if(rule) f.config("off",3,"guarded-project");
@@ -250,7 +252,18 @@ for (const scenario of ["fact","budget","instruction","revoked","busy"]) {
       const worker:PromotionWorker={
         root:f.root,projectId:f.projectId,lane:rule?"instruction":"fact",
         experimentalSyntheticOnly:true,maxAssessments:scenario==="budget"?1:5,
-        trustedTranscriptOptions:{trustedSessionDirs:[f.sessions]},approved:()=>approved,
+        trustedTranscriptOptions:{trustedSessionDirs:[f.sessions]},approved:()=>{
+          const dir=f.paths.governance.transactions;
+          if(late && existsSync(dir)){
+            const id=readdirSync(dir).find(id=>existsSync(join(dir,id,"workspace","patches","receipts",id+".json")));
+            if(id){
+              stagedId=id;
+              if(scenario==="late_error") throw Error("approval unavailable");
+              return false;
+            }
+          }
+          return approved;
+        },
         primary:typed(),confirmation:typed(),canonical:{async assess(){throw Error("empty context expected");}},
         guarded:{async assess(req){
           calls++;
@@ -274,10 +287,16 @@ for (const scenario of ["fact","budget","instruction","revoked","busy"]) {
       if(scenario==="busy") {
         try { expect(await drainPromotion(worker)).toBe("busy"); } finally { release(); }
       }
-      const ok=scenario!=="revoked"&&scenario!=="budget";
+      const ok=!late&&scenario!=="revoked"&&scenario!=="budget";
       expect(await running).toBe(ok?"applied":"held");
       expect(queueIdentity()).toEqual(before);
-      expect(calls).toBe(rule?4:ok?2:1);
+      expect(calls).toBe(rule?4:(ok||late)?2:1);
+      if(late){
+        expect(stagedId).not.toBe("");
+        expect(existsSync(join(f.paths.governance.transactions,stagedId))).toBe(false);
+        expect(existsSync(join(f.root,"patches","receipts",stagedId+".json"))).toBe(false);
+        expect(readCanonicalGeneration(f.root)).toBe(0);
+      }
       const status=promotionStatus(f.root);
       expect(status.reserved).toBe(calls);
       expect(status.jobs).toHaveLength(1);

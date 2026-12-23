@@ -12,7 +12,11 @@ export { StaleCanonicalGenerationError } from "./governance-writer-lock";
 export type GovernanceTransactionStage = "validated" | "staged" | "intent_written" | "canonical_published" | "generation_published" | "projections_derived" | "complete";
 export interface PrivacyManifestSnapshotCommitment { original: string; working: string; }
 export interface GovernanceTransactionManifest { transaction_id: string; stage: GovernanceTransactionStage; expected_generation: number; next_generation: number; created_at: string; updated_at: string; result?: MemoryPatch; privacy_manifest_snapshot?: boolean; privacy_snapshot_commitment?: PrivacyManifestSnapshotCommitment; privacy_projection_target_ids?: string[]; }
-export interface GovernanceTransactionOptions { transactionId: string; expectedGeneration?: number; now: string; faultAfterStage?: GovernanceTransactionStage; snapshotPrivacyManifests?: boolean; privacyPurgeOpIds?: readonly string[]; }
+export class GovernanceAdmissionChangedError extends Error {
+  constructor() { super("governance_admission_changed"); }
+}
+
+export interface GovernanceTransactionOptions { beforeIntent?: () => boolean; transactionId: string; expectedGeneration?: number; now: string; faultAfterStage?: GovernanceTransactionStage; snapshotPrivacyManifests?: boolean; privacyPurgeOpIds?: readonly string[]; }
 export class GovernanceRecoveryBlockedError extends Error { constructor(message: string) { super(message); this.name = "GovernanceRecoveryBlockedError"; } }
 
 function safeTransactionId(value: string): string { if (!value || basename(value) !== value || value === "." || value === "..") throw new Error("Invalid governance transaction ID"); return value.replace(/[^a-zA-Z0-9_.-]/g, "_"); }
@@ -414,6 +418,12 @@ export function runGovernanceTransaction(root: string, options: GovernanceTransa
           ? [op.target_id] : []))];
       manifest = { ...manifest, stage: "staged", updated_at: options.now, result,
         ...(options.snapshotPrivacyManifests ? { privacy_projection_target_ids: projectionTargets } : {}) }; maybeFault(options, "staged");
+      // Last synchronous veto under the writer lock. Recovery must honor durable intent.
+      if (options.beforeIntent !== undefined) {
+        let admitted = false;
+        try { admitted = options.beforeIntent() === true; } catch { /* unavailable approval */ }
+        if (!admitted) throw new GovernanceAdmissionChangedError();
+      }
       manifest = { ...manifest, stage: "intent_written", updated_at: options.now, privacy_manifest_snapshot: options.snapshotPrivacyManifests === true, privacy_snapshot_commitment: privacyCommitment }; writeTransactionManifest(root, manifest); durableIntent = true; maybeFault(options, "intent_written");
       publishTransactionWorkspace(root, transactionId, privacyCommitment); manifest = { ...manifest, stage: "canonical_published", updated_at: options.now }; writeTransactionManifest(root, manifest); maybeFault(options, "canonical_published");
       writeCanonicalStateAtomic(root, { generation: next, last_transaction_id: transactionId, updated_at: options.now }); manifest = { ...manifest, stage: "generation_published", updated_at: options.now }; writeTransactionManifest(root, manifest); maybeFault(options, "generation_published");

@@ -1,3 +1,4 @@
+import { GovernanceAdmissionChangedError } from "./governance-transaction";
 import { realpathSync } from "node:fs";
 import { factStoreIdentity } from "./semantic-fact-store";
 import { transactionWorkspacePath } from "./governance-transaction";
@@ -143,11 +144,12 @@ export async function promoteHybridProjectFact(input: ProjectFactOptions) {
   leases.set(permit, { root, store, workspace, patch: JSON.stringify(patch), identity: first.identity, op: JSON.stringify(op), generation, expires: Date.now() + 60000 });
   try {
     const receipt = applyPatch(root, patch, { now, selectedOpIds: [op.op_id], expectedGeneration: generation,
-      trustedTranscriptOptions: proof, semanticAutoPermit: permit });
+      beforeIntent: () => !!current(), trustedTranscriptOptions: proof, semanticAutoPermit: permit });
     const applied = receipt.applied_ops.includes(op.op_id);
     return { status: applied ? "applied" : "held", reason: applied ? "fact_applied" : "fact_apply_held",
       applied_ops: receipt.applied_ops.length, receipt };
   } catch (error) {
+    if (error instanceof GovernanceAdmissionChangedError) return held("fact_admission_changed");
     if (error instanceof GovernanceWriterBusyError) return held("fact_writer_busy");
     if (error instanceof StaleCanonicalGenerationError) return held("fact_generation_stale");
     throw error;

@@ -12,6 +12,8 @@ import type { SemanticAutoPermit } from "./semantic-auto-permit";
 export { listPatchFiles, readPatchFile, writePatchFile } from "./patch-direct";
 
 export interface ApplyPatchOptions {
+  /** Additional synchronous veto only. Never serialized or replayed during recovery. */
+  beforeIntent?: () => boolean;
   selectedOpIds?: string[];
   now: string;
   expectedGeneration?: number;
@@ -186,6 +188,7 @@ export function applyPatch(root: string, patch: MemoryPatch, options: ApplyPatch
       // only for selected privacy-purge operations.
       snapshotPrivacyManifests: privacyPurgeRequested,
       privacyPurgeOpIds,
+      beforeIntent: options.beforeIntent,
       expectedGeneration: options.expectedGeneration,
       now: options.now,
       faultAfterStage: options.faultAfterStage,

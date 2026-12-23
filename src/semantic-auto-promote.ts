@@ -1,3 +1,4 @@
+import { GovernanceAdmissionChangedError } from "./governance-transaction";
 import { GovernanceWriterBusyError, StaleCanonicalGenerationError } from "./governance-writer-lock";
 import { hybridInstructionScreen } from "./semantic-hybrid-screen";
 import { scanSecrets } from "./secret-scanner";
@@ -230,9 +231,11 @@ async function runPromotion(options: SemanticAutoPromotionOptions, hybrid?: Hybr
       now, selectedOpIds: [autoOp.op_id],
       expectedGeneration: proposalGeneration,
       trustedTranscriptOptions: options.trustedTranscriptOptions,
+      ...(hybrid ? { beforeIntent: current } : {}),
       semanticAutoPermit: permit,
     });
   } catch (error) {
+    if (hybrid && error instanceof GovernanceAdmissionChangedError) return held("hybrid_admission_changed", created);
     if (hybrid && error instanceof GovernanceWriterBusyError)
       return held("hybrid_writer_busy", created);
     if (hybrid && error instanceof StaleCanonicalGenerationError)
