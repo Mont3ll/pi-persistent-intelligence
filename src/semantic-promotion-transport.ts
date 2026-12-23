@@ -43,6 +43,9 @@ export function transportHost(input:SyntheticTransport, live:()=>boolean=()=>tru
       timer=setTimeout(abort,timeoutMs);
       const response=await Promise.race([cancelled,exchange(stage,json,controller.signal)]);
       if(!allowed() || typeof response!=="string" || Buffer.byteLength(response)>16000)throw Error();
+      // Semantic adapters consume objects. The canonical validator owns decoding
+      // and must receive the original bounded string, including whitespace.
+      if(stage==="canonical")return response;
       return JSON.parse(response) as unknown;
     } catch { throw Error("promotion_transport_unavailable"); }
     finally {

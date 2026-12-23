@@ -1,7 +1,7 @@
 import {test,expect} from "bun:test";
 import {transportHost,type SyntheticTransport} from "../../src/semantic-promotion-transport";
 import type {SemanticRequest} from "../../src/semantic-assessment";
-import type {CanonicalContextRequest} from "../../src/semantic-canonical-context";
+import {canonicalContextRequest,validateCanonicalRelations,type CanonicalContextRequest} from "../../src/semantic-canonical-context";
 
 const req={version:1,source:{role:"user",sessionId:"s",turnId:"t",text:"fixture",hash:"h"},instructions:"test"} as const satisfies SemanticRequest;
 const canonical:CanonicalContextRequest={version:1,contextHash:"h",candidate:"fixture",rules:[],instructions:"test"};
@@ -26,7 +26,7 @@ test("transport separates stages and requires independent canonical consent",()=
   await expect(host.worker.canonical.assess(canonical,signal)).rejects.toThrow("promotion_transport_unavailable");
   expect(calls).toEqual(["review","primary","confirmation","guarded"]);
   input.approveCanonicalContext=()=>true;
-  expect(await transportHost(input).worker.canonical.assess(canonical,signal)).toEqual(canonical);
+  expect(await transportHost(input).worker.canonical.assess(canonical,signal)).toBe(JSON.stringify(canonical));
 }));
 test("transport refuses changed targets and oversized serialized requests",()=>fixture(async(input,calls)=>{
   const host=transportHost(input);
@@ -54,4 +54,31 @@ test("transport discards a response after admission closes",()=>fixture(async(in
   const host=transportHost(input,()=>active);
   await expect(host.worker.primary.assess(req)).rejects.toThrow("promotion_transport_unavailable");
   expect(host.worker.approved()).toBe(false);
+}));
+
+test("nonempty canonical exchange preserves wire text for the strict scorer",()=>fixture(async(input)=>{
+  const request=canonicalContextRequest("The sensor reports pressure.",[{
+    ref:"r1",statement:"Use short report titles.",scope:"project",layer:"L2",
+    appliesWhen:[],doesNotApplyWhen:[],exceptions:[],
+  }]);
+  input.approveCanonicalContext=()=>true;
+  const relations=[{ref:"r1",relation:"unrelated"}];
+  const reply={version:1,contextHash:request.contextHash,relations};
+  let wire=" "+JSON.stringify(reply)+"\n";
+  input.exchange=async()=>wire;
+  const adapter=transportHost(input).worker.canonical;
+  const receive=()=>adapter.assess(request,new AbortController().signal);
+  const raw=await receive();
+  expect(raw).toBe(wire);
+  expect(validateCanonicalRelations(request,raw)).toEqual(relations);
+  const conflict=[{ref:"r1",relation:"contradicts"}];
+  wire=JSON.stringify({...reply,relations:conflict});
+  expect(validateCanonicalRelations(request,await receive())).toEqual(conflict);
+  for(const invalid of ["malformed",JSON.stringify({...reply,contextHash:"wrong"}),
+    JSON.stringify({...reply,relations:[]}),JSON.stringify(JSON.stringify(reply))]){
+    wire=invalid;
+    expect(validateCanonicalRelations(request,await receive())).toBe(null);
+  }
+  wire="x".repeat(16001);
+  await expect(receive()).rejects.toThrow("promotion_transport_unavailable");
 }));
