@@ -12,7 +12,11 @@ export { StaleCanonicalGenerationError } from "./governance-writer-lock";
 export type GovernanceTransactionStage = "validated" | "staged" | "intent_written" | "canonical_published" | "generation_published" | "projections_derived" | "complete";
 export interface PrivacyManifestSnapshotCommitment { original: string; working: string; }
 export interface GovernanceTransactionManifest { transaction_id: string; stage: GovernanceTransactionStage; expected_generation: number; next_generation: number; created_at: string; updated_at: string; result?: MemoryPatch; privacy_manifest_snapshot?: boolean; privacy_snapshot_commitment?: PrivacyManifestSnapshotCommitment; privacy_projection_target_ids?: string[]; }
-export interface GovernanceTransactionOptions { transactionId: string; expectedGeneration?: number; now: string; faultAfterStage?: GovernanceTransactionStage; snapshotPrivacyManifests?: boolean; privacyPurgeOpIds?: readonly string[]; }
+export class GovernanceAdmissionChangedError extends Error {
+  constructor() { super("governance_admission_changed"); }
+}
+
+export interface GovernanceTransactionOptions { beforeIntent?: () => boolean; transactionId: string; expectedGeneration?: number; now: string; faultAfterStage?: GovernanceTransactionStage; snapshotPrivacyManifests?: boolean; privacyPurgeOpIds?: readonly string[]; }
 export class GovernanceRecoveryBlockedError extends Error { constructor(message: string) { super(message); this.name = "GovernanceRecoveryBlockedError"; } }
 
 function safeTransactionId(value: string): string { if (!value || basename(value) !== value || value === "." || value === "..") throw new Error("Invalid governance transaction ID"); return value.replace(/[^a-zA-Z0-9_.-]/g, "_"); }
@@ -117,6 +121,13 @@ function snapshotPrivacyManifests(root: string, workspace: string): void {
   }
 }
 
+// The live SQLite queue has independent reservations and private modes.
+// Never snapshot it or publish it back, even from pre-existing recovery workspaces.
+function runtimeChildren(dir: string): string[] {
+  if (!lstatSync(dir).isDirectory()) throw new Error("invalid runtime directory");
+  return readdirSync(dir).filter(name => name !== "semantic-review-v1");
+}
+
 function cloneLiveStore(root: string, transactionId: string, privacyManifestSnapshot = false): string {
   ensureMemoryDirs(root);
   const workspace = transactionWorkspacePath(root, transactionId);
@@ -124,6 +135,14 @@ function cloneLiveStore(root: string, transactionId: string, privacyManifestSnap
   mkdirSync(workspace, { recursive: true });
   for (const entry of WORKSPACE_ENTRIES) {
     const source = join(root, entry);
+    if (entry === "runtime") {
+      const target = join(workspace, entry);
+      mkdirSync(target, { recursive: true });
+      for (const name of runtimeChildren(source)) {
+        cpSync(join(source, name), join(target, name), { recursive: true, force: true });
+      }
+      continue;
+    }
     if (existsSync(source)) cpSync(source, join(workspace, entry), { recursive: true, force: true });
   }
   try {
@@ -298,7 +317,24 @@ function publishPrivacyManifestRedactions(root: string, workspace: string, expec
   }
 }
 function publishEntry(root: string, workspace: string, entry: string): void { const source = join(workspace, entry); if (!existsSync(source)) return; const destination = join(root, entry); const staged = `${destination}.tx-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`; rmSync(staged, { recursive: true, force: true }); cpSync(source, staged, { recursive: true, force: true }); rmSync(destination, { recursive: true, force: true }); renameSync(staged, destination); }
-function publishEntries(root: string, workspace: string, entries: readonly string[]): void { for (const entry of entries) publishEntry(root, workspace, entry); }
+function publishEntries(root: string, workspace: string, entries: readonly string[]): void {
+  for (const entry of entries) {
+    if (entry !== "runtime") {
+      publishEntry(root, workspace, entry);
+      continue;
+    }
+    const source = join(workspace, entry);
+    if (!existsSync(source)) continue;
+    const destination = join(root, entry);
+    mkdirSync(destination, { recursive: true });
+    const staged = new Set(runtimeChildren(source));
+    const previous = runtimeChildren(destination);
+    for (const name of staged) publishEntry(destination, source, name);
+    for (const name of previous) {
+      if (!staged.has(name)) rmSync(join(destination, name), { recursive: true, force: true });
+    }
+  }
+}
 export function publishTransactionWorkspace(root: string, transactionId: string, expectedCommitment?: PrivacyManifestSnapshotCommitment): void { const workspace = transactionWorkspacePath(root, transactionId); if (!existsSync(workspace)) throw new GovernanceRecoveryBlockedError(`Missing transaction workspace for ${transactionId}`); publishPrivacyManifestRedactions(root, workspace, expectedCommitment); publishEntries(root, workspace, [...CANONICAL_ENTRIES, ...AUXILIARY_ENTRIES]); }
 
 /**
@@ -382,6 +418,12 @@ export function runGovernanceTransaction(root: string, options: GovernanceTransa
           ? [op.target_id] : []))];
       manifest = { ...manifest, stage: "staged", updated_at: options.now, result,
         ...(options.snapshotPrivacyManifests ? { privacy_projection_target_ids: projectionTargets } : {}) }; maybeFault(options, "staged");
+      // Last synchronous veto under the writer lock. Recovery must honor durable intent.
+      if (options.beforeIntent !== undefined) {
+        let admitted = false;
+        try { admitted = options.beforeIntent() === true; } catch { /* unavailable approval */ }
+        if (!admitted) throw new GovernanceAdmissionChangedError();
+      }
       manifest = { ...manifest, stage: "intent_written", updated_at: options.now, privacy_manifest_snapshot: options.snapshotPrivacyManifests === true, privacy_snapshot_commitment: privacyCommitment }; writeTransactionManifest(root, manifest); durableIntent = true; maybeFault(options, "intent_written");
       publishTransactionWorkspace(root, transactionId, privacyCommitment); manifest = { ...manifest, stage: "canonical_published", updated_at: options.now }; writeTransactionManifest(root, manifest); maybeFault(options, "canonical_published");
       writeCanonicalStateAtomic(root, { generation: next, last_transaction_id: transactionId, updated_at: options.now }); manifest = { ...manifest, stage: "generation_published", updated_at: options.now }; writeTransactionManifest(root, manifest); maybeFault(options, "generation_published");

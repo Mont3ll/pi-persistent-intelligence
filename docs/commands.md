@@ -66,6 +66,7 @@ The queue command is registered even when queued typed review is disabled (the d
 
 | Command | Description |
 |---|---|
+| `/memory-semantic-queue promotion-status [offset]` | Show experimental promotion job outcomes and separate cumulative assessment reservations. Does not dispatch work. |
 | `/memory-semantic-queue status [offset]` | Inspect counts, attempt cap, and up to 100 job IDs with states and reasons per page; no raw source text or transcript paths. Omit the subcommand for status. |
 | `/memory-semantic-queue drain` | In a primary interactive host, process at most one admitted pending assessment in the currently approved project. Requires explicit project, store, provider and data-transmission approval; respects the persistent attempt cap and review-only materialization. |
 | `/memory-semantic-queue discard <id>` | Hold an unstarted pending job without dispatching an assessment. |
