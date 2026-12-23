@@ -221,20 +221,20 @@ for (const scenario of ["agree", "instruction", "revoked", "wrong-project", "def
   });
 }
 
-import { enqueuePromotion, drainPromotion, promotionStatus, type PromotionWorker } from "../../src/semantic-review-queue";
-for (const scenario of ["fact","budget","instruction","revoked","busy","late_fact","late_instruction","late_error"]) {
+import { enqueueSyntheticHostTurn, runSyntheticPromotionCheckpoint, enqueuePromotion, drainPromotion, promotionStatus, type PromotionWorker } from "../../src/semantic-review-queue";
+for (const scenario of ["fact","budget","instruction","revoked","busy","late_fact","late_instruction","late_error","host_fact","host_instruction"]) {
   test("durable promotion worker: "+scenario,async()=>{
     const f=fixture();
     try {
-      const rule=scenario==="instruction"||scenario==="late_instruction";
+      const rule=scenario==="host_instruction"||scenario==="instruction"||scenario==="late_instruction";
       const late=scenario.startsWith("late_");
       let stagedId="";
       const turn=f.turn("promotion",rule?instruction:fact);
       f.transcript([turn]);
       if(rule) f.config("off",3,"guarded-project");
       else {
-        expect(f.enqueue(turn)).toBe("queued");
-        expect(await drainTypedReview(f.opts())).toBe("complete");
+        if(scenario!=="host_fact")expect(f.enqueue(turn)).toBe("queued");
+        if(scenario!=="host_fact")expect(await drainTypedReview(f.opts())).toBe("complete");
         const config=JSON.parse(readFileSync(f.paths.config,"utf8"));
         config.curator.autoCurate="all-eligible";
         config.curator.minEvidenceCount=1;
@@ -271,6 +271,17 @@ for (const scenario of ["fact","budget","instruction","revoked","busy","late_fac
           return {...proposal(req),propositions:[{...item,start:0,end:instruction.length}]};
         }},
       };
+      if(scenario.startsWith("host_")){
+        const host={worker,review:f.opts().adapter};
+        expect(enqueueSyntheticHostTurn(host,turn,now())).toBe("queued");
+        expect(enqueueSyntheticHostTurn(host,turn,now())).toBe("existing");
+        expect(await runSyntheticPromotionCheckpoint(host,now)).toContain("promotion=applied");
+        expect(await runSyntheticPromotionCheckpoint(host,now)).toContain("promotion=idle");
+        expect(loadActiveRecords(f.root)).toHaveLength(1);
+        expect(promotionStatus(f.root).reserved).toBe(rule?4:2);
+        expect(typedReviewStatus(f.root).reserved).toBe(rule?0:1);
+        return;
+      }
       const input=rule?turn:listCandidates(f.root)[0]!.id;
       expect(enqueuePromotion({...worker,maxAssessments:0},input)).toBe("disabled");
       expect(enqueuePromotion(worker,input)).toBe("queued");

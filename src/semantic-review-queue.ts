@@ -112,7 +112,7 @@ export function discardPendingTypedReview(root:string,id:string):boolean{
  if(!/^[a-f0-9]{64}$/.test(id))return false;
  return withDb(root,db=>tx(db,()=>db.query("UPDATE jobs SET state='held',reason='owner_discarded' WHERE id=? AND state='pending'").run(id).changes===1),false)??false;
 }
-type DrainOptions={root:string;projectId:string;now:()=>string;adapter:SemanticAdapter;stillApproved:()=>boolean;trustedTranscriptOptions?:TranscriptProofOptions};
+type DrainOptions={onNewCandidate?:(id:string)=>void;root:string;projectId:string;now:()=>string;adapter:SemanticAdapter;stillApproved:()=>boolean;trustedTranscriptOptions?:TranscriptProofOptions};
 /** At most one dispatch per invocation; one outstanding claim per store
  * (including abandoned/crashed claims). No automatic reclaim or retry. */
 export async function drainTypedReview(options:DrainOptions):Promise<string>{
@@ -165,17 +165,23 @@ export async function drainTypedReview(options:DrainOptions):Promise<string>{
    // SQLite claim/finalization serialized against owner acknowledgement.
    // Existing materializer takes the governance writer lock. The two stores
    // are not a single transaction; crash after accrual leaves started held.
-   return withDb(root,db=>tx(db,()=>{
+   let createdOne=false;
+   const outcome=withDb(root,db=>tx(db,()=>{
     if(!rows(db,"SELECT * FROM jobs WHERE id=? AND state='started'",job.id).length)return "held";
     if(!stillApproved()||!limit(root)||used(db)>limit(root)||sourceBlocked(root,job)){
      db.query("UPDATE jobs SET state='held',reason='admission_changed' WHERE id=?").run(job.id);return "held";
     }
     const result=materializeSemanticCaptureCandidates(root,fresh,plan,projectId,options.now());
+    createdOne=result.created===1 && !result.held;
     const state=result.rejected||plan.outcome!=="proposed"?"held":"complete";
     db.query("UPDATE jobs SET state=?,reason=?,created=?,held=?,rejected=? WHERE id=?")
      .run(state,state==="complete"?"review_processed":"materialization_held",result.created,result.held,result.rejected,job.id);
     return state;
    }),false)??"held";
+   if(outcome==="complete" && createdOne && options.onNewCandidate){
+     options.onNewCandidate(semanticCandidateId(job.sessionId,job.turnId,job.sourceHash,0,fresh.text.length,projectId));
+   }
+   return outcome;
   }catch{
    // If publication partially succeeded, preserve it and do not re-assess.
    finish("failed","processing_failed_reconcile");return "failed";
@@ -393,4 +399,41 @@ export async function drainPromotion(options: PromotionWorker): Promise<string> 
     }
     return finish(result.applied_ops === 1 ? "applied" : "held",denied || result.reason);
   } catch { return finish("failed","processing_failed_reconcile"); }
+}
+
+// Explicit injection for isolated synthetic lifecycle runs only. No provider discovery.
+export type SyntheticHostPromotion = {
+  worker: PromotionWorker;
+  review?: SemanticAdapter;
+};
+
+export function enqueueSyntheticHostTurn(host: SyntheticHostPromotion, turn: OriginalTurn, now: string) {
+  const w=host.worker;
+  if (!permitted(w)) return "disabled";
+  if (w.lane==="instruction") return enqueuePromotion(w,turn);
+  if (!host.review || !typedReviewEnabled(w.root)) return "disabled";
+  return enqueueTypedReview(w.root,turn,w.projectId,now);
+}
+
+export async function runSyntheticPromotionCheckpoint(
+  host: SyntheticHostPromotion, now: () => string,
+) {
+  const w = host.worker;
+  if (!permitted(w)) return "disabled";
+  let review = "off", admission = "none";
+  if (w.lane === "fact") {
+    if (!host.review) return "disabled";
+    let candidate = "";
+    review = await drainTypedReview({
+      root:w.root, projectId:w.projectId, now, adapter:host.review,
+      trustedTranscriptOptions:w.trustedTranscriptOptions,
+      stillApproved:()=>permitted(w),
+      onNewCandidate:id=>{candidate=id;},
+    });
+    // Only bridge a new whole-turn fact from this drain. No historical inbox scan.
+    if (candidate) admission = enqueuePromotion(w,candidate);
+  }
+  if (!permitted(w)) return "disabled";
+  const promotion = promotionStatus(w.root).cap ? await drainPromotion(w) : "idle";
+  return "review="+review+" admission="+admission+" promotion="+promotion;
 }
