@@ -112,10 +112,14 @@ export function discardPendingTypedReview(root:string,id:string):boolean{
  if(!/^[a-f0-9]{64}$/.test(id))return false;
  return withDb(root,db=>tx(db,()=>db.query("UPDATE jobs SET state='held',reason='owner_discarded' WHERE id=? AND state='pending'").run(id).changes===1),false)??false;
 }
-type DrainOptions={onNewCandidate?:(id:string)=>void;root:string;projectId:string;now:()=>string;adapter:SemanticAdapter;stillApproved:()=>boolean;trustedTranscriptOptions?:TranscriptProofOptions};
+type DrainOptions={root:string;projectId:string;now:()=>string;adapter:SemanticAdapter;stillApproved:()=>boolean;trustedTranscriptOptions?:TranscriptProofOptions};
 /** At most one dispatch per invocation; one outstanding claim per store
  * (including abandoned/crashed claims). No automatic reclaim or retry. */
 export async function drainTypedReview(options:DrainOptions):Promise<string>{
+ return processReview(options);
+}
+
+async function processReview(options:DrainOptions, bridge?:{worker:PromotionWorker; admission:string}):Promise<string>{
  const {root,projectId,adapter,stillApproved}=options;
  if(!limit(root)||!stillApproved())return "disabled";
  const pending=withDb(root,db=>rows(db,"SELECT * FROM jobs WHERE state='pending' AND projectId=? ORDER BY checks,createdAt,id LIMIT 32",projectId),false)??[];
@@ -165,23 +169,23 @@ export async function drainTypedReview(options:DrainOptions):Promise<string>{
    // SQLite claim/finalization serialized against owner acknowledgement.
    // Existing materializer takes the governance writer lock. The two stores
    // are not a single transaction; crash after accrual leaves started held.
-   let createdOne=false;
-   const outcome=withDb(root,db=>tx(db,()=>{
+   return withDb(root,db=>tx(db,()=>{
     if(!rows(db,"SELECT * FROM jobs WHERE id=? AND state='started'",job.id).length)return "held";
     if(!stillApproved()||!limit(root)||used(db)>limit(root)||sourceBlocked(root,job)){
      db.query("UPDATE jobs SET state='held',reason='admission_changed' WHERE id=?").run(job.id);return "held";
     }
     const result=materializeSemanticCaptureCandidates(root,fresh,plan,projectId,options.now());
-    createdOne=result.created===1 && !result.held;
     const state=result.rejected||plan.outcome!=="proposed"?"held":"complete";
     db.query("UPDATE jobs SET state=?,reason=?,created=?,held=?,rejected=? WHERE id=?")
      .run(state,state==="complete"?"review_processed":"materialization_held",result.created,result.held,result.rejected,job.id);
+    // Commit review completion and eligible promotion enqueue in one SQLite transaction.
+    // The JSONL inbox publication above remains a separate durability boundary.
+    if(bridge && state==="complete" && result.created===1 && !result.held){
+      const id=semanticCandidateId(job.sessionId,job.turnId,job.sourceHash,0,fresh.text.length,projectId);
+      bridge.admission=admitPromotion(bridge.worker,id,db);
+    }
     return state;
    }),false)??"held";
-   if(outcome==="complete" && createdOne && options.onNewCandidate){
-     options.onNewCandidate(semanticCandidateId(job.sessionId,job.turnId,job.sourceHash,0,fresh.text.length,projectId));
-   }
-   return outcome;
   }catch{
    // If publication partially succeeded, preserve it and do not re-assess.
    finish("failed","processing_failed_reconcile");return "failed";
@@ -225,8 +229,7 @@ export interface PromotionWorker {
   trustedTranscriptOptions?: TranscriptProofOptions;
 }
 
-function promotionTx<T>(root: string, fn: (db: Db) => T): T {
-  const value = withDb(root, db => tx(db, () => {
+function ensurePromotionTables(db: Db) {
     db.exec(`CREATE TABLE IF NOT EXISTS promotions(
       id TEXT PRIMARY KEY, store TEXT NOT NULL, projectId TEXT NOT NULL,
       sessionId TEXT NOT NULL, turnId TEXT NOT NULL, sourceHash TEXT NOT NULL,
@@ -238,6 +241,10 @@ function promotionTx<T>(root: string, fn: (db: Db) => T): T {
       job TEXT NOT NULL, stage TEXT NOT NULL, reservedAt TEXT NOT NULL, PRIMARY KEY(job,stage));
       CREATE TABLE IF NOT EXISTS promotion_budget(
       singleton INTEGER PRIMARY KEY CHECK(singleton=1), cap INTEGER NOT NULL);`);
+}
+function promotionTx<T>(root: string, fn: (db: Db) => T): T {
+  const value = withDb(root, db => tx(db, () => {
+    ensurePromotionTables(db);
     return fn(db);
   }));
   if (value === null) throw Error("promotion_store_unavailable");
@@ -267,6 +274,10 @@ function permitted(w: PromotionWorker) {
 }
 
 export function enqueuePromotion(w: PromotionWorker, input: string | OriginalTurn) {
+  return admitPromotion(w,input);
+}
+
+function admitPromotion(w: PromotionWorker, input: string | OriginalTurn, reviewDb?: Db): string {
   if (!permitted(w)) return "disabled";
   const {root,projectId,lane} = w;
   const store = factStoreIdentity(root);
@@ -291,7 +302,7 @@ export function enqueuePromotion(w: PromotionWorker, input: string | OriginalTur
   if (lane === "fact" ? candidateId !== input :
     semanticTurnHasReviewEvidence(readEvidenceRecords(root),sessionId,turnId,sourceHash)) return "held";
   const id = digest(JSON.stringify(["promotion-v1",store,projectId,sessionId,turnId,sourceHash,lane]));
-  return promotionTx(root, db => {
+  const insert = (db: Db) => {
     const prior = db.query("SELECT id FROM promotions WHERE projectId=? AND sessionId=? AND turnId=?")
       .get(projectId,sessionId,turnId) as {id:string}|null;
     if (prior) return prior.id === id ? "existing" : "held";
@@ -303,7 +314,10 @@ export function enqueuePromotion(w: PromotionWorker, input: string | OriginalTur
     db.query("INSERT INTO promotions(id,store,projectId,sessionId,turnId,sourceHash,candidateId,lane,state,reason,createdAt) VALUES(?,?,?,?,?,?,?,?,'pending','queued',?)")
       .run(id,store,projectId,sessionId,turnId,sourceHash,candidateId,lane,new Date().toISOString());
     return "queued";
-  });
+  };
+  if (!reviewDb) return promotionTx(root,insert);
+  ensurePromotionTables(reviewDb);
+  return insert(reviewDb);
 }
 
 export function promotionStatus(root: string, offset = 0) {
@@ -415,6 +429,20 @@ export function enqueueSyntheticHostTurn(host: SyntheticHostPromotion, turn: Ori
   return enqueueTypedReview(w.root,turn,w.projectId,now);
 }
 
+/** One review and its durable enqueue only. Dispatch always follows commit. */
+export async function stageSyntheticFactReview(host: SyntheticHostPromotion, now: () => string) {
+  const w = Object.freeze({...host.worker});
+  if (w.lane !== "fact" || !host.review || !permitted(w))
+    return {review:"disabled", admission:"none"};
+  const bridge = {worker:w, admission:"none"};
+  const review = await processReview({
+    root:w.root, projectId:w.projectId, now, adapter:host.review,
+    trustedTranscriptOptions:w.trustedTranscriptOptions,
+    stillApproved:()=>permitted(w),
+  },bridge);
+  return {review, admission:review==="complete" ? bridge.admission : "none"};
+}
+
 export async function runSyntheticPromotionCheckpoint(
   host: SyntheticHostPromotion, now: () => string,
 ) {
@@ -423,15 +451,7 @@ export async function runSyntheticPromotionCheckpoint(
   let review = "off", admission = "none";
   if (w.lane === "fact") {
     if (!host.review) return "disabled";
-    let candidate = "";
-    review = await drainTypedReview({
-      root:w.root, projectId:w.projectId, now, adapter:host.review,
-      trustedTranscriptOptions:w.trustedTranscriptOptions,
-      stillApproved:()=>permitted(w),
-      onNewCandidate:id=>{candidate=id;},
-    });
-    // Only bridge a new whole-turn fact from this drain. No historical inbox scan.
-    if (candidate) admission = enqueuePromotion(w,candidate);
+    ({review,admission}=await stageSyntheticFactReview(host,now));
   }
   if (!permitted(w)) return "disabled";
   const promotion = promotionStatus(w.root).cap ? await drainPromotion(w) : "idle";

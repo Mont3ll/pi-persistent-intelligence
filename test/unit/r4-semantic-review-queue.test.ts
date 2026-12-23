@@ -221,8 +221,8 @@ for (const scenario of ["agree", "instruction", "revoked", "wrong-project", "def
   });
 }
 
-import { enqueueSyntheticHostTurn, runSyntheticPromotionCheckpoint, enqueuePromotion, drainPromotion, promotionStatus, type PromotionWorker } from "../../src/semantic-review-queue";
-for (const scenario of ["fact","budget","instruction","revoked","busy","late_fact","late_instruction","late_error","host_fact","host_instruction"]) {
+import { stageSyntheticFactReview, enqueueSyntheticHostTurn, runSyntheticPromotionCheckpoint, enqueuePromotion, drainPromotion, promotionStatus, type PromotionWorker } from "../../src/semantic-review-queue";
+for (const scenario of ["fact","budget","instruction","revoked","busy","late_fact","late_instruction","late_error","host_fact","host_instruction","host_reopen"]) {
   test("durable promotion worker: "+scenario,async()=>{
     const f=fixture();
     try {
@@ -233,8 +233,8 @@ for (const scenario of ["fact","budget","instruction","revoked","busy","late_fac
       f.transcript([turn]);
       if(rule) f.config("off",3,"guarded-project");
       else {
-        if(scenario!=="host_fact")expect(f.enqueue(turn)).toBe("queued");
-        if(scenario!=="host_fact")expect(await drainTypedReview(f.opts())).toBe("complete");
+        if(scenario!=="host_fact" && scenario!=="host_reopen")expect(f.enqueue(turn)).toBe("queued");
+        if(scenario!=="host_fact" && scenario!=="host_reopen")expect(await drainTypedReview(f.opts())).toBe("complete");
         const config=JSON.parse(readFileSync(f.paths.config,"utf8"));
         config.curator.autoCurate="all-eligible";
         config.curator.minEvidenceCount=1;
@@ -275,7 +275,16 @@ for (const scenario of ["fact","budget","instruction","revoked","busy","late_fac
         const host={worker,review:f.opts().adapter};
         expect(enqueueSyntheticHostTurn(host,turn,now())).toBe("queued");
         expect(enqueueSyntheticHostTurn(host,turn,now())).toBe("existing");
-        expect(await runSyntheticPromotionCheckpoint(host,now)).toContain("promotion=applied");
+        if(scenario==="host_reopen"){
+          expect(await stageSyntheticFactReview(host,now)).toEqual({review:"complete",admission:"queued"});
+          expect(typedReviewStatus(f.root).reserved).toBe(1);
+          expect(promotionStatus(f.root).jobs).toHaveLength(1);
+          expect(promotionStatus(f.root).reserved).toBe(0);
+          expect(calls).toBe(0);
+          expect(loadActiveRecords(f.root)).toHaveLength(0);
+        }
+        const reopened={worker:{...worker},review:f.opts().adapter};
+        expect(await runSyntheticPromotionCheckpoint(reopened,now)).toContain("promotion=applied");
         expect(await runSyntheticPromotionCheckpoint(host,now)).toContain("promotion=idle");
         expect(loadActiveRecords(f.root)).toHaveLength(1);
         expect(promotionStatus(f.root).reserved).toBe(rule?4:2);
