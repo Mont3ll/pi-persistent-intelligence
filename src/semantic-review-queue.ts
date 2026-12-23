@@ -328,7 +328,7 @@ export async function drainPromotion(options: PromotionWorker): Promise<string> 
   const {root,projectId,lane} = w;
   const store = factStoreIdentity(root);
   if (!store) return "held";
-  const job = promotionTx(root, db => {
+  const claim = promotionTx(root, db => {
     if (promotionCap(db) !== w.maxAssessments) return "budget_mismatch";
     if (db.query("SELECT 1 FROM promotions WHERE state='started'").get()) return "busy";
     const row = db.query("SELECT * FROM promotions WHERE projectId=? AND lane=? AND state='pending' ORDER BY rowid LIMIT 1")
@@ -339,7 +339,8 @@ export async function drainPromotion(options: PromotionWorker): Promise<string> 
     db.query("UPDATE promotions SET state='started',reason='claimed',ownerPid=? WHERE id=?").run(process.pid,row.id);
     return row;
   });
-  if (typeof job === "string") return job;
+  if (typeof claim === "string") return claim;
+  const job: PromotionJob = claim;
   const current = () => permitted(w) && factStoreIdentity(root) === store && !sourceBlocked(root,job)
     && promotionTx(root, db => promotionCap(db) === w.maxAssessments &&
       !!db.query("SELECT 1 FROM promotions WHERE id=? AND state='started' AND ownerPid=?").get(job.id,process.pid));
