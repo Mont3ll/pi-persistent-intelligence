@@ -23,7 +23,13 @@ export function offlineCommandTransport(input: OfflineCommand): SyntheticTranspo
   const target = Object.freeze({...input.target});
   const worker = Object.freeze({...input.worker});
   return { worker, target, timeoutMs, approveCanonicalContext,
-    async exchange(stage, json, signal) {
+    exchange: commandExchange(executable, args, stage => ({PI_R4_OFFLINE_STAGE: stage}))
+  };
+}
+
+export function commandExchange(executable: string, args: readonly string[],
+  environment: (stage:string) => Record<string,string>): SyntheticTransport["exchange"] {
+  return async (stage, json, signal) => {
       if (signal.aborted || Buffer.byteLength(json) > (stage === "canonical" ? 48000 : 36000))
         throw Error("offline_command_unavailable");
       const dir = mkdtempSync(join(tmpdir(), "pi-promotion-"));
@@ -32,9 +38,9 @@ export function offlineCommandTransport(input: OfflineCommand): SyntheticTranspo
         mkdirSync(HOME, {mode: 0o700});
         mkdirSync(TMPDIR, {mode: 0o700});
         return await new Promise<string>((resolve, reject) => {
-          const child = spawn(executable, args, {
+          const child = spawn(executable, [...args], {
             cwd: dir, shell: false, stdio: ["pipe", "pipe", "ignore"],
-            env: { PATH: "/usr/bin:/bin", HOME, TMPDIR, PI_R4_OFFLINE_STAGE: stage }
+            env: { PATH: "/usr/bin:/bin", HOME, TMPDIR, ...environment(stage) }
           });
           let failed = false, bytes = 0;
           const chunks: Buffer[] = [];
@@ -66,6 +72,5 @@ export function offlineCommandTransport(input: OfflineCommand): SyntheticTranspo
       } finally {
         rmSync(dir, {recursive:true, force:true});
       }
-    }
   };
 }

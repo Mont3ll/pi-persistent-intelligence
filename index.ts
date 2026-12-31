@@ -12,7 +12,7 @@ import { createReinforcementCommands } from "./src/commands/reinforcement";
 import { createSessionCommands } from "./src/commands/sessions";
 import type { CommandDefinition, CommandUiContext } from "./src/commands/types";
 import { createLifecycleHandlers, type LifecycleState } from "./src/lifecycle";
-import {exchangeStatus,promotionPreflight,promotionStatus,typedReviewStatus,drainTypedReview,acknowledgeInterruptedTypedReview,discardPendingTypedReview} from "./src/semantic-review-queue";
+import {acknowledgePromotion,discardPendingPromotion,holdRedactedSources,exchangeStatus,promotionPreflight,promotionStatus,typedReviewStatus,drainTypedReview,acknowledgeInterruptedTypedReview,discardPendingTypedReview} from "./src/semantic-review-queue";
 import {configuredTypedReviewAdapter} from "./src/semantic-host-capture";
 import {resolveProjectIdentity} from "./src/profile";
 import {isChildProcess} from "./src/sessions/store";
@@ -144,6 +144,15 @@ export default function persistentIntelligence(pi: ExtensionAPI) {
           const result=promotionPreflight(root,resolveProjectIdentity(ctx.cwd).project_id);
           ctx.ui.notify(JSON.stringify(result),"info");return;
         }
+        if(action==="privacy-sweep" && words.length===1){
+          ctx.ui.notify("Pending assessments held for redacted sources: "+holdRedactedSources(root),"info");return;
+        }
+        if(action==="promotion-discard" && words.length===2){
+          ctx.ui.notify(discardPendingPromotion(root,words[1]!)?"Pending promotion held.":"No matching pending promotion.","info");return;
+        }
+        if(action==="promotion-acknowledge" && words.length===3 && words[2]==="--workers-stopped"){
+          ctx.ui.notify(acknowledgePromotion(root,words[1]!,true)?"Interrupted promotion held. No retry or refund.":"No matching stopped promotion worker.","info");return;
+        }
         if(action==="discard"&&words.length===2){ctx.ui.notify(discardPendingTypedReview(root,words[1]!)?"Pending source held; no assessment sent.":"No matching pending source.","info");return;}
         if(action==="acknowledge"&&words.length===3&&words[2]==="--workers-stopped"){
           ctx.ui.notify(acknowledgeInterruptedTypedReview(root,words[1]!)?"Interrupted reservation held; no retry or refund.":"No matching started reservation.","info");return;
@@ -154,7 +163,7 @@ export default function persistentIntelligence(pi: ExtensionAPI) {
           const result=await drainTypedReview({root:capturedRoot,projectId,now:nowIso,adapter:approved.adapter,stillApproved:()=>root===capturedRoot&&approved.stillApproved()});
           ctx.ui.notify("Typed review queue: "+result,"info");return;
         }
-        ctx.ui.notify("Usage: /memory-semantic-queue status [offset] | promotion-status [offset] | exchange-status | promotion-preflight | drain | discard <id> | acknowledge <id> --workers-stopped","warning");
+        ctx.ui.notify("Usage: /memory-semantic-queue status [offset] | promotion-status [offset] | exchange-status | promotion-preflight | privacy-sweep | promotion-discard <id> | promotion-acknowledge <id> --workers-stopped | drain | discard <id> | acknowledge <id> --workers-stopped","warning");
       }catch{ctx.ui.notify("Typed review queue unavailable; inspect local store.","warning");}
     },
   });

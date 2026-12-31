@@ -104,6 +104,12 @@ export function findEvidenceById(root: string, id: string): EvidenceRecord | nul
   return readEvidenceRecords(root).find((record) => record.id === id) ?? null;
 }
 
+// Keep evidence-only consumers independent of the optional Bun queue runtime.
+const privacyListeners = new Set<(root:string)=>void>();
+export function onEvidenceRedacted(listener:(root:string)=>void) {
+  privacyListeners.add(listener);
+}
+
 export function redactEvidenceForMemory(root: string, memoryId: string): void {
   const paths = ensureMemoryDirs(root);
   const records = readEvidenceRecords(root).map((record) => {
@@ -118,4 +124,8 @@ export function redactEvidenceForMemory(root: string, memoryId: string): void {
     };
   });
   writeJsonl(paths.memory.evidence, records);
+  for (const notify of privacyListeners) {
+    try { notify(root); }
+    catch { /* Redaction is durable. Session startup repeats the queue sweep. */ }
+  }
 }

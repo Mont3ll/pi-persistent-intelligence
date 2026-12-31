@@ -1,3 +1,4 @@
+import { configuredBinding } from "./semantic-promotion-transport";
 import {observeExchange} from "./semantic-exchange-accounting";
 import {createHash} from "node:crypto";
 import {closeSync,existsSync,lstatSync,mkdirSync,openSync,realpathSync} from "node:fs";
@@ -5,7 +6,7 @@ import {join} from "node:path";
 import {loadConfig} from "./config";
 import {ensureMemoryDirs} from "./paths";
 import {scanSecrets,shouldBlockPersistence} from "./secret-scanner";
-import {readEvidenceRecords} from "./evidence";
+import {onEvidenceRedacted,readEvidenceRecords} from "./evidence";
 import {resolveQueuedSemanticTurn,createTranscriptDiscoveryIndex,type TranscriptProofOptions} from "./transcript-proof";
 import {inspectTypedSemanticProposal,semanticRequest,type OriginalTurn,type SemanticAdapter} from "./semantic-assessment";
 import {planTypedSemanticCapture} from "./semantic-typed-capture";
@@ -75,7 +76,16 @@ function sourceBlocked(root:string,job:Pick<Job,"sessionId"|"turnId">):boolean {
 /** Queue stores only source identity/hash and counts, never raw text, request,
  * model response, transcript path or credentials. Reopen trusted transcript
  * at dispatch and immediately before materialization. */
-export function enqueueTypedReview(root:string,original:OriginalTurn,projectId:string,now:string):"queued"|"existing"|"held"|"full"{
+function bindJob(db:Db, id:string, target?:string) {
+  if (!target) return;
+  db.exec("CREATE TABLE IF NOT EXISTS command_bindings(job TEXT PRIMARY KEY, target TEXT NOT NULL)");
+  db.query("INSERT INTO command_bindings VALUES(?,?)").run(id,target);
+}
+function bindingSql(db:Db) {
+  return db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='command_bindings'").get()
+    ? "COALESCE((SELECT target FROM command_bindings WHERE job=id),'')" : "''";
+}
+export function enqueueTypedReview(root:string,original:OriginalTurn,projectId:string,now:string,target?:string):"queued"|"existing"|"held"|"full"{
  if(!typedReviewEnabled(root)||!safeId(original.sessionId)||original.sessionId==="current-session"||original.sessionId==="unknown"
   ||!safeId(original.turnId)||!safeId(projectId)||!original.text.trim()||original.text.length>32000
   ||isSyntheticCaptureContext(original.text)||scanSecrets(original.text).findings.length!==0
@@ -83,10 +93,11 @@ export function enqueueTypedReview(root:string,original:OriginalTurn,projectId:s
  const sourceHash=digest(original.text),id=jobId(original.sessionId,original.turnId,sourceHash,projectId);
  return withDb<"queued"|"existing"|"held"|"full">(root,db=>tx(db,()=>{
   const old=rows(db,"SELECT * FROM jobs WHERE sessionId=? AND turnId=? AND projectId=?",original.sessionId,original.turnId,projectId)[0];
-  if(old)return old.id===id?"existing":"held";
+  if(old)return old.id===id && db.query("SELECT 1 FROM jobs WHERE id=? AND "+bindingSql(db)+"=?").get(id,target??"")?"existing":"held";
   if((db.query("SELECT COUNT(*) AS n FROM jobs").get() as {n:number}).n>=10000)return "full";
   db.query("INSERT INTO jobs(id,sessionId,turnId,sourceHash,projectId,state,reason,createdAt) VALUES(?,?,?,?,?,'pending','awaiting_source',?)")
    .run(id,original.sessionId,original.turnId,sourceHash,projectId,now);
+  bindJob(db,id,target);
   return "queued";
  }))??"held";
 }
@@ -123,7 +134,7 @@ export async function drainTypedReview(options:DrainOptions):Promise<string>{
 async function processReview(options:DrainOptions, bridge?:{worker:PromotionWorker; admission:string}):Promise<string>{
  const {root,projectId,adapter,stillApproved}=options;
  if(!limit(root)||!stillApproved())return "disabled";
- const pending=withDb(root,db=>rows(db,"SELECT * FROM jobs WHERE state='pending' AND projectId=? ORDER BY checks,createdAt,id LIMIT 32",projectId),false)??[];
+ const pending=withDb(root,db=>rows(db,"SELECT * FROM jobs WHERE state='pending' AND projectId=? AND "+bindingSql(db)+"=? ORDER BY checks,createdAt,id LIMIT 32",projectId,bridge?.worker[configuredBinding]??""),false)??[];
  if(!pending.length)return "idle";
  const indexed={...options.trustedTranscriptOptions,discoveryIndex:createTranscriptDiscoveryIndex(options.trustedTranscriptOptions)};
  for(const job of pending){
@@ -223,7 +234,8 @@ export interface PromotionWorker {
   root: string;
   projectId: string;
   lane: PromotionLane;
-  experimentalSyntheticOnly: true;
+  experimentalSyntheticOnly?: true;
+  [configuredBinding]?: string;
   maxAssessments: number;
   approved: () => boolean;
   primary: SemanticAdapter;
@@ -269,7 +281,7 @@ function eligibleMode(root: string, lane: PromotionLane) {
       && cfg.curator.semanticAuto === "guarded-project" && cfg.curator.autoCurate !== "off";
 }
 function permitted(w: PromotionWorker) {
-  return w.experimentalSyntheticOnly === true && safeId(w.projectId)
+  return (w.experimentalSyntheticOnly === true || /^[a-f0-9]{64}$/.test(w[configuredBinding] ?? "")) && safeId(w.projectId)
     && Number.isSafeInteger(w.maxAssessments) && w.maxAssessments > 0 && w.maxAssessments <= 10000
     && w.primary !== w.confirmation && typeof w.primary?.assess === "function"
     && typeof w.confirmation?.assess === "function" && typeof w.canonical?.assess === "function"
@@ -309,14 +321,15 @@ function admitPromotion(w: PromotionWorker, input: string | OriginalTurn, review
   const insert = (db: Db) => {
     const prior = db.query("SELECT id FROM promotions WHERE projectId=? AND sessionId=? AND turnId=?")
       .get(projectId,sessionId,turnId) as {id:string}|null;
-    if (prior) return prior.id === id ? "existing" : "held";
-    if (lane === "fact" && !db.query("SELECT 1 FROM jobs WHERE id=? AND state='complete'")
-      .get(jobId(sessionId,turnId,sourceHash,projectId))) return "held";
+    if (prior) return prior.id === id && db.query("SELECT 1 FROM promotions WHERE id=? AND "+bindingSql(db)+"=?").get(id,w[configuredBinding]??"") ? "existing" : "held";
+    if (lane === "fact" && !db.query("SELECT 1 FROM jobs WHERE id=? AND state='complete' AND "+bindingSql(db)+"=?")
+      .get(jobId(sessionId,turnId,sourceHash,projectId),w[configuredBinding]??"")) return "held";
     if ((db.query("SELECT count(*) AS n FROM promotions").get() as {n:number}).n >= 10000) return "full";
     db.query("INSERT OR IGNORE INTO promotion_budget VALUES(1,?)").run(w.maxAssessments);
     if (promotionCap(db) !== w.maxAssessments) return "budget_mismatch";
     db.query("INSERT INTO promotions(id,store,projectId,sessionId,turnId,sourceHash,candidateId,lane,state,reason,createdAt) VALUES(?,?,?,?,?,?,?,?,'pending','queued',?)")
       .run(id,store,projectId,sessionId,turnId,sourceHash,candidateId,lane,new Date().toISOString());
+    bindJob(db,id,w[configuredBinding]);
     return "queued";
   };
   if (!reviewDb) return promotionTx(root,insert);
@@ -332,6 +345,41 @@ export function promotionStatus(root: string, offset = 0) {
     cap: promotionCap(db), reserved: promotionUsage(db),
     jobs: db.query("SELECT id,candidateId,lane,state,reason,attempts,createdAt,finishedAt FROM promotions ORDER BY rowid DESC LIMIT 100 OFFSET ?").all(offset),
   }));
+}
+
+/** Reconcile durable pending work against privacy tombstones. Started work
+ * retains its reservation and uses the existing pre-apply source checks. */
+export function holdRedactedSources(root: string): number {
+  return withDb(root, db => {
+    const blocked = new Set<string>();
+    for (const e of readEvidenceRecords(root)) {
+      if ((e.redaction_status === "deleted" || e.redaction_status === "redacted") &&
+          e.source_session_id && e.source_turn_id)
+        blocked.add(JSON.stringify([e.source_session_id, e.source_turn_id]));
+    }
+    if (!blocked.size) return 0;
+    return tx(db, () => {
+      let count = 0;
+      for (const table of ["jobs","promotions"]) {
+        if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
+        const pending = db.query("SELECT id,sessionId,turnId FROM "+table+" WHERE state='pending'").all() as
+          Array<Pick<Job,"id"|"sessionId"|"turnId">>;
+        for (const row of pending) {
+          if (!blocked.has(JSON.stringify([row.sessionId,row.turnId]))) continue;
+          count += db.query("UPDATE "+table+" SET state='held',reason='source_redacted' WHERE id=? AND state='pending'").run(row.id).changes;
+        }
+      }
+      return count;
+    });
+  },false) ?? 0;
+}
+
+export function discardPendingPromotion(root:string,id:string) {
+  return withDb(root,db=>tx(db,()=>{
+    if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='promotions'").get()) return false;
+    return db.query("UPDATE promotions SET state='held',reason='owner_discarded',finishedAt=? WHERE id=? AND state='pending'")
+      .run(new Date().toISOString(),id).changes===1;
+  }),false) ?? false;
 }
 
 export function acknowledgePromotion(root: string, id: string, workersStopped: boolean) {
@@ -355,8 +403,8 @@ export async function drainPromotion(options: PromotionWorker): Promise<string> 
   const claim = promotionTx(root, db => {
     if (promotionCap(db) !== w.maxAssessments) return "budget_mismatch";
     if (db.query("SELECT 1 FROM promotions WHERE state='started'").get()) return "busy";
-    const row = db.query("SELECT * FROM promotions WHERE projectId=? AND lane=? AND state='pending' ORDER BY rowid LIMIT 1")
-      .get(projectId,lane) as PromotionJob|null;
+    const row = db.query("SELECT * FROM promotions WHERE projectId=? AND lane=? AND state='pending' AND "+bindingSql(db)+"=? ORDER BY rowid LIMIT 1")
+      .get(projectId,lane,w[configuredBinding]??"") as PromotionJob|null;
     if (!row) return "idle";
     if (row.store !== store) return "store_changed";
     if (promotionUsage(db) >= promotionCap(db)) return "budget_exhausted";
@@ -430,7 +478,7 @@ export function enqueueSyntheticHostTurn(host: SyntheticHostPromotion, turn: Ori
   if (!permitted(w)) return "disabled";
   if (w.lane==="instruction") return enqueuePromotion(w,turn);
   if (!host.review || !typedReviewEnabled(w.root)) return "disabled";
-  return enqueueTypedReview(w.root,turn,w.projectId,now);
+  return enqueueTypedReview(w.root,turn,w.projectId,now,w[configuredBinding]);
 }
 
 /** One review and its durable enqueue only. Dispatch always follows commit. */
@@ -471,7 +519,7 @@ function declaredSettings(){
 
 // Never open a second queue connection during admission. Reservations stay in
 // the existing SQLite transactions, including the last permitted assessment.
-export function bindSyntheticSessionPolicy(w:PromotionWorker){
+export function bindSyntheticSessionPolicy(w:Pick<PromotionWorker,"root"|"projectId"|"lane"|"maxAssessments">){
   return bindSyntheticPolicy(()=>{
     const store=factStoreIdentity(w.root);
     return {raw:process.env.PI_R4_PROMOTION_POLICY,store:store?digest(store):"",
@@ -544,3 +592,6 @@ export function exchangeStatus(root:string){
     return result;
   }),false)??empty();
 }
+
+// Register after initialization so evidence-only tools need no SQLite import.
+onEvidenceRedacted(holdRedactedSources);
