@@ -1,4 +1,5 @@
 import { createReviewScheduler } from "./review-scheduler";
+import { offlineCommandTransport, type OfflineCommand } from "./semantic-promotion-command";
 import {transportHost,type SyntheticTransport} from "./semantic-promotion-transport";
 import { Type } from "@sinclair/typebox";
 import { readFileSync, watch as fsWatch } from "node:fs";
@@ -77,6 +78,7 @@ type LifecycleDependencies = {
   /** Only supplied by isolated synthetic hosts. The extension entry point omits this. */
   syntheticPromotion?: SyntheticHostPromotion;
   syntheticTransport?: SyntheticTransport;
+  offlinePromotionCommand?: OfflineCommand;
   requireSyntheticPolicy?: boolean;
   nowIso(): string;
   extractText(content: unknown): string;
@@ -86,7 +88,10 @@ type LifecycleDependencies = {
 };
 
 export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState, dependencies: LifecycleDependencies) {
-  const supplied=dependencies.syntheticTransport;
+  const command = dependencies.offlinePromotionCommand;
+  if (command && (dependencies.syntheticTransport || dependencies.syntheticPromotion))
+    throw Error("ambiguous_synthetic_host");
+  const supplied = command ? offlineCommandTransport(command) : dependencies.syntheticTransport;
   const transport=supplied && Object.freeze({...supplied,worker:Object.freeze({...supplied.worker}),
     target:Object.freeze({...supplied.target})});
   if(transport){
