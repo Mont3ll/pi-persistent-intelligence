@@ -1,3 +1,4 @@
+import { createReviewScheduler } from "./review-scheduler";
 import {transportHost,type SyntheticTransport} from "./semantic-promotion-transport";
 import { Type } from "@sinclair/typebox";
 import { readFileSync, watch as fsWatch } from "node:fs";
@@ -96,7 +97,8 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
   // No repeated provider calls for the same persisted message in one
   // extension lifetime; normal candidate/evidence replays remain idempotent.
   const semanticTurnsSeen = new Set<string>();
-  let reviewEpoch=0, reviewRunning=false, typedSession=false;
+  let reviewEpoch=0, typedSession=false;
+  const scheduleReview = createReviewScheduler();
   // Epochs invalidate existing work. A closed session also rejects new events
   // that would otherwise capture the post-shutdown epoch as if it were live.
   const requirePolicy=dependencies.requireSyntheticPolicy===true;
@@ -131,22 +133,30 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       }).catch(()=>{if(epoch===reviewEpoch && ctx?.hasUI)ctx.ui.notify("Synthetic promotion held. Inspect promotion-status.","warning");});
       return;
     }
-    if(reviewRunning||isChildProcess()||!typedReviewEnabled(state.root))return;
+    if(isChildProcess()||!typedReviewEnabled(state.root))return;
     const root=state.root,epoch=reviewEpoch;
     let projectId:string;
     try{projectId=resolveProjectIdentity(state.sessionCwd).project_id;}catch{return;}
     const configured=configuredTypedReviewAdapter(root,projectId);
     if(!configured)return;
-    reviewRunning=true;
-    // Do not await a provider in an interactive lifecycle callback. The
-    // bounded transcript lookup is still synchronous local work.
-    void Promise.resolve().then(()=>drainTypedReview({root,projectId,now:dependencies.nowIso,adapter:configured.adapter,
-      stillApproved:()=>live(epoch)&&state.root===root&&resolveProjectIdentity(state.sessionCwd).project_id===projectId&&configured.stillApproved()})).then(result=>{
-      if(reviewEpoch===epoch&&ctx?.hasUI){
-        const status=typedReviewStatus(root);
+    // Capture this checkpoint's approval. A later session or changed target
+    // must not inherit permission while waiting for an earlier drain.
+    const current = () => live(epoch) && state.root === root &&
+      resolveProjectIdentity(state.sessionCwd).project_id === projectId &&
+      configured.stillApproved();
+    void scheduleReview(async () => {
+      if (!current() || isChildProcess() || !typedReviewEnabled(root)) return;
+      const result = await drainTypedReview({
+        root, projectId, now: dependencies.nowIso, adapter: configured.adapter,
+        stillApproved: current
+      });
+      if (live(epoch) && ctx?.hasUI) {
+        const status = typedReviewStatus(root);
         ctx.ui.notify("Typed review queue: "+result+"; reserved "+status.reserved+"/"+status.limit+". /memory-semantic-queue","info");
       }
-    }).catch(()=>{if(reviewEpoch===epoch&&ctx?.hasUI)ctx.ui.notify("Typed review queue held; inspect /memory-semantic-queue","warning");}).finally(()=>{reviewRunning=false;});
+    }).catch(() => {
+      if (live(epoch) && ctx?.hasUI) ctx.ui.notify("Typed review queue held; inspect /memory-semantic-queue","warning");
+    });
   }
   return {
     sessionStart: async (_event: any, ctx: CommandUiContext) => {
