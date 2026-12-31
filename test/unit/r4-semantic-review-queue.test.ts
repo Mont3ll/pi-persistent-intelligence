@@ -359,3 +359,41 @@ test("exchange status separates offline review results from unobserved reservati
     f.close();
   }
 });
+
+import { redactEvidenceForMemory } from "../../src/evidence";
+import { holdRedactedSources, discardPendingPromotion } from "../../src/semantic-review-queue";
+
+test("configured target cannot adopt a review-only job or leak a bound job to manual drain",async()=>{
+ const f=fixture();
+ try {
+  const a=f.turn("legacy",fact), b=f.turn("bound",fact);
+  f.transcript([a,b]);
+  expect(f.enqueue(a)).toBe("queued");
+  const bind=(turn:OriginalTurn,target:string)=>enqueueTypedReview(f.root,turn,f.projectId,now(),target);
+  expect(bind(a,"a".repeat(64))).toBe("held");
+  expect(bind(b,"a".repeat(64))).toBe("queued");
+  expect(bind(b,"b".repeat(64))).toBe("held");
+  expect(f.enqueue(b)).toBe("held");
+  await drainTypedReview(f.opts());
+  expect(await drainTypedReview(f.opts())).toBe("idle");
+  expect(f.calls()).toBe(1);
+ } finally { f.close(); }
+});
+
+test("privacy purge holds pending work without spending an assessment",()=>{
+ const f=fixture();
+ try {
+  const t=f.turn("purge",fact);
+  expect(f.enqueue(t)).toBe("queued");
+  writeFileSync(f.paths.memory.evidence,JSON.stringify({
+    id:"ev_purge",source_session_id:t.sessionId,source_turn_id:t.turnId,
+    related_memory_ids:["mem_purge"],redaction_status:"none",source_summary:"fixture"
+  })+"\n");
+  redactEvidenceForMemory(f.root,"mem_purge");
+  const status=typedReviewStatus(f.root);
+  expect(status.reserved).toBe(0);
+  expect(status.jobs).toMatchObject([{state:"held",reason:"source_redacted"}]);
+  expect(holdRedactedSources(f.root)).toBe(0);
+  expect(discardPendingPromotion(f.root,"unknown")).toBe(false);
+ } finally { f.close(); }
+});

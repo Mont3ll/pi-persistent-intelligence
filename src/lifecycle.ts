@@ -1,3 +1,4 @@
+import { configuredPromotion } from "./configured-promotion";
 import { createReviewScheduler } from "./review-scheduler";
 import { offlineCommandTransport, type OfflineCommand } from "./semantic-promotion-command";
 import {transportHost,type SyntheticTransport} from "./semantic-promotion-transport";
@@ -28,7 +29,7 @@ import { actionsFromAgentMessages } from "./capture-activity";
 import { processCaptureTurn } from "./capture-coordinator";
 import { promoteSemanticTurnAutomatically } from "./semantic-auto-promote";
 import { configuredSemanticAutoAdapter, configuredTypedReviewAdapter, resolvePersistedSemanticUserTurn, type SemanticSessionManager } from "./semantic-host-capture";
-import {bindSyntheticSessionPolicy,type SyntheticHostPromotion,runSyntheticPromotionCheckpoint,enqueueSyntheticHostTurn,typedReviewEnabled,enqueueTypedReview,drainTypedReview,typedReviewStatus} from "./semantic-review-queue";
+import {holdRedactedSources,bindSyntheticSessionPolicy,type SyntheticHostPromotion,runSyntheticPromotionCheckpoint,enqueueSyntheticHostTurn,typedReviewEnabled,enqueueTypedReview,drainTypedReview,typedReviewStatus} from "./semantic-review-queue";
 import { resolveProjectIdentity } from "./profile";
 import { isSyntheticCaptureContext } from "./capture-intent";
 import { resolveCaptureSessionIdentity } from "./capture-provenance";
@@ -110,8 +111,21 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
   let sessionPolicy:()=>boolean=()=>!requirePolicy;
   let sessionClosed=false;
   const live=(epoch:number)=>!sessionClosed && epoch===reviewEpoch;
+  let requested = false;
+  let configuredTransport: SyntheticTransport | undefined;
+  const managed = () => requested || !!dependencies.syntheticPromotion;
   function boundHost(){
     if(sessionClosed)return;
+    if (requested) {
+      const selected = configuredTransport, epoch = reviewEpoch;
+      if (!selected || isChildProcess()) return;
+      const {root,projectId,lane} = selected.worker;
+      const current = () => live(epoch) && selected === configuredTransport &&
+        state.root === root && resolveProjectIdentity(state.sessionCwd).project_id === projectId &&
+        (lane === "fact" ? typedReviewEnabled(root) : !typedSession);
+      if (!current()) return;
+      return transportHost(selected, current);
+    }
     const host=dependencies.syntheticPromotion;
     if(!host || isChildProcess()) return;
     const worker=host.worker, epoch=reviewEpoch;
@@ -127,15 +141,15 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
   let syntheticTail=Promise.resolve();
   function kickReview(ctx:CommandUiContext|undefined, originatingEpoch:number){
     if(!live(originatingEpoch))return;
-    if(dependencies.syntheticPromotion){
+    if(managed()){
       const epoch=reviewEpoch;
       syntheticTail=syntheticTail.then(async()=>{
         if(!live(epoch))return;
         const host=boundHost();
         if(!host)return;
         const result=await runSyntheticPromotionCheckpoint(host,dependencies.nowIso);
-        if(epoch===reviewEpoch && ctx?.hasUI)ctx.ui.notify("Synthetic promotion: "+result,"info");
-      }).catch(()=>{if(epoch===reviewEpoch && ctx?.hasUI)ctx.ui.notify("Synthetic promotion held. Inspect promotion-status.","warning");});
+        if(epoch===reviewEpoch && ctx?.hasUI)ctx.ui.notify((requested?"Governed promotion: ":"Synthetic promotion: ")+result,"info");
+      }).catch(()=>{if(epoch===reviewEpoch && ctx?.hasUI)ctx.ui.notify(requested?"Governed promotion held. Inspect promotion-status.":"Synthetic promotion held. Inspect promotion-status.","warning");});
       return;
     }
     if(isChildProcess()||!typedReviewEnabled(state.root))return;
@@ -167,6 +181,9 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
     sessionStart: async (_event: any, ctx: CommandUiContext) => {
       const eventEpoch=++reviewEpoch;
       sessionClosed=false;
+      configuredTransport=undefined;
+      requested=!dependencies.syntheticPromotion && !!process.env.PI_R4_PROMOTION_COMMAND &&
+        process.env.PI_R4_PROMOTION_COMMAND !== "off";
       sessionPolicy=()=>!requirePolicy;
       if(requirePolicy){
         const worker=dependencies.syntheticPromotion?.worker;
@@ -191,6 +208,16 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       ensureMemoryDirs(state.root);
       state.sessionCwd = ctx.cwd ?? process.cwd();
       typedSession=typedReviewEnabled(state.root);
+      if (!isChildProcess() && (requested || typedSession)) {
+        try { holdRedactedSources(state.root); }
+        catch { if (ctx?.hasUI) ctx.ui.notify("Queue privacy sweep unavailable. Inspect queue storage.","warning"); }
+      }
+      if (requested && !isChildProcess()) {
+        try { configuredTransport = configuredPromotion(state.root,resolveProjectIdentity(state.sessionCwd).project_id); }
+        catch { configuredTransport = undefined; }
+        if (!configuredTransport && ctx?.hasUI)
+          ctx.ui.notify("Promotion command disabled for this session. Check approval and promotion-preflight.","warning");
+      }
       state.inboxOverlayShown = false;  // reset per session
       await setupQmd(state.root);
       if(!live(eventEpoch))return;
@@ -212,7 +239,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       // candidates and ONLY with explicit source-aware auto curation enabled.
       // No timers, legacy backfill, or relaxed eligibility. The apply boundary
       // independently revalidates the original source and governs every write.
-      if (!dependencies.syntheticPromotion && !isChildProcess() && !typedReviewEnabled(state.root)) {
+      if (!managed() && !isChildProcess() && !typedReviewEnabled(state.root)) {
         try {
           const retry = retryVerifiedSourceCandidatesAtSessionStart(state.root, {
             now: dependencies.nowIso(),
@@ -542,7 +569,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       const captureSessionId = identity.session_id;
       const typedEnabled = typedReviewEnabled(state.root);
       typedSession ||= typedEnabled;
-      const semanticEnabled = !dependencies.syntheticPromotion && !typedSession && loadConfig(state.root).curator.semanticAuto === "guarded-project";
+      const semanticEnabled = !managed() && !typedSession && loadConfig(state.root).curator.semanticAuto === "guarded-project";
       const semanticAdapter = semanticEnabled ? configuredSemanticAutoAdapter() : null;
       for (const [messageIndex, msg] of eventMessages.entries()) {
         if(!live(eventEpoch))return;
@@ -581,7 +608,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
                 });
               }
             }
-            if (dependencies.syntheticPromotion) {
+            if (managed()) {
               try {
                 const host=boundHost(), manager=ctx?.sessionManager;
                 const turn=host && identity.identity_quality==="observed_session_id"
@@ -590,9 +617,9 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
                 if(host && turn && host.worker.approved()){
                   const original={sessionId:captureSessionId,turnId:turn.turnId,text:turn.text};
                   const result=enqueueSyntheticHostTurn(host,original,dependencies.nowIso());
-                  if(ctx?.hasUI && result!=="queued" && result!=="existing")ctx.ui.notify("Synthetic source "+result,"warning");
+                  if(ctx?.hasUI && result!=="queued" && result!=="existing")ctx.ui.notify((requested?"Semantic source ":"Synthetic source ")+result,"warning");
                 }
-              } catch { if(ctx?.hasUI)ctx.ui.notify("Synthetic enqueue held.","warning"); }
+              } catch { if(ctx?.hasUI)ctx.ui.notify(requested?"Semantic enqueue held.":"Synthetic enqueue held.","warning"); }
             } else if (typedEnabled && !isChildProcess()) {
               try{
                 const manager=ctx?.sessionManager;
@@ -601,7 +628,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
                 if((result==="held"||result==="full")&&ctx?.hasUI)ctx.ui.notify("Typed review source "+result+"; no legacy capture fallback.","warning");
               }catch{if(ctx?.hasUI)ctx.ui.notify("Typed review enqueue failed; no legacy capture fallback.","warning");}
             }
-            if (!dependencies.syntheticPromotion && !typedSession && !semanticAttempted) {
+            if (!managed() && !typedSession && !semanticAttempted) {
               // Without an explicitly authorized model or a real persisted
               // Pi entry ID, retain the legacy inbox route for manual review.
               // Generic v1 auto-curation is disabled below in semantic mode.
@@ -668,6 +695,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
     },
     sessionShutdown: async (event: any) => {
       sessionClosed=true;
+      configuredTransport=undefined;
       sessionPolicy=()=>false;
       reviewEpoch++;
       // Clear all timers and watchers
@@ -685,7 +713,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       const consolidationModel = dependencies.resolveConsolidationModel(state.lastObservedModel);
       let consolidationResult: ConsolidationResult | null = null;
 
-      if (!dependencies.syntheticPromotion && !typedSession && !typedReviewEnabled(state.root) && state.pendingUserMessages.length >= 3) {
+      if (!managed() && !typedSession && !typedReviewEnabled(state.root) && state.pendingUserMessages.length >= 3) {
         consolidationResult = await runConsolidation(
           state.root, state.pendingUserMessages, state.pendingAssistantMessages,
           todayString(), state.sessionCwd, pi, consolidationModel.model,
@@ -717,7 +745,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       // Guarded semantic mode only applies its own source-bound operation
       // at agentEnd. Never let generic v1 recurrence/bulk auto curation
       // authorize a semantic turn through the legacy evidence floor.
-      if (!dependencies.syntheticPromotion && autoCurate !== "off" && cfg.curator.semanticAuto === "off" && !typedSession && !typedReviewEnabled(state.root)) {
+      if (!managed() && autoCurate !== "off" && cfg.curator.semanticAuto === "off" && !typedSession && !typedReviewEnabled(state.root)) {
         try {
           const vaultPath = cfg.vault.path ?? process.env.PI_VAULT_PATH;
           const patch = curateInbox(state.root, { now: dependencies.nowIso(), mode: "auto", vaultPath, governanceMode: cfg.governance.mode });

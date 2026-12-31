@@ -2,6 +2,7 @@ import {exchangeObserver} from "./semantic-exchange-accounting";
 import type { PromotionWorker, SyntheticHostPromotion } from "./semantic-review-queue";
 import type { SemanticAdapter } from "./semantic-assessment";
 
+export const configuredBinding = Symbol("configured promotion binding");
 type Stage = "review" | "primary" | "confirmation" | "guarded" | "canonical";
 export type SyntheticTransport = {
   worker: Omit<PromotionWorker,"primary"|"confirmation"|"guarded"|"canonical">;
@@ -11,7 +12,7 @@ export type SyntheticTransport = {
   exchange: (stage:Stage, json:string, signal:AbortSignal)=>Promise<string>;
 };
 
-/** Trusted offline harness injection only. Does not create a provider client. */
+/** Session-bound transport. No provider discovery or automatic consent. */
 export function transportHost(input:SyntheticTransport, live:()=>boolean=()=>true): SyntheticHostPromotion {
   const {exchange,timeoutMs,approveCanonicalContext}=input;
   const target=Object.freeze({...input.target});
@@ -22,7 +23,7 @@ export function transportHost(input:SyntheticTransport, live:()=>boolean=()=>tru
     target.retention===process.env.PI_R4_TYPED_RETENTION;
   const approved=()=>{
     try {
-      return spec.experimentalSyntheticOnly===true && Number.isSafeInteger(timeoutMs)
+      return (spec.experimentalSyntheticOnly===true || !!spec[configuredBinding]) && Number.isSafeInteger(timeoutMs)
         && timeoutMs>0 && timeoutMs<=20000 && typeof exchange==="function"
         && live() && spec.approved()===true && matches() && live();
     } catch { return false; }
