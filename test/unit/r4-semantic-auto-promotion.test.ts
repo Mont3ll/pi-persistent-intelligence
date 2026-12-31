@@ -1,3 +1,4 @@
+import { acquireGovernanceWriterLock, readGovernanceWriterLock } from "../../src/governance-writer-lock";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -5,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../../src/config";
 import { ensureMemoryDirs } from "../../src/paths";
-import { promoteSemanticTurnAutomatically } from "../../src/semantic-auto-promote";
+import { promoteHybridProjectInstruction, promoteSemanticTurnAutomatically } from "../../src/semantic-auto-promote";
 import { listCandidates, replaceCandidates } from "../../src/inbox";
 import { readEvidenceRecords } from "../../src/evidence";
 import { loadActiveRecords } from "../../src/store";
@@ -439,3 +440,105 @@ describe("R4 opt-in semantic auto L2 guarded end-to-end (isolated stores)", () =
     } finally { rmSync(f.tmp, { recursive: true, force: true }); }
   });
 });
+
+describe("hybrid project instruction governance", () => {
+  for (const scenario of ["agree", "fact", "task", "disagree", "revoked", "missing", "invalid", "disabled"]) {
+    test(scenario, async () => {
+      const f = fixture(scenario !== "disabled"), legacy = adapterFor();
+      let approved = true;
+      const typed = (kind: string) => {
+        const { start, end, ...p } = assessed().propositions[0]!;
+        return { ...assessed(), propositions: [{ ...p, kind }] };
+      };
+      const primary = adapterFor(() => scenario === "invalid" ? {} :
+        typed(scenario === "fact" || scenario === "task" ? scenario : "instruction"));
+      const confirmation = adapterFor(() => {
+        if (scenario === "revoked") approved = false;
+        return typed(scenario === "disagree" ? "fact" : "instruction");
+      });
+      try {
+        if (scenario === "missing") rmSync(f.sessionFile);
+        const result = await promoteHybridProjectInstruction({
+          root: f.root, projectId: f.projectId, now, original, adapter: legacy.adapter,
+          trustedTranscriptOptions: { trustedSessionDirs: [f.sessions] },
+          stillApproved: () => approved, typedPrimary: primary.adapter, typedConfirmation: confirmation.adapter,
+          canonicalContextAdapter: { assess: async () => { throw new Error("expected empty context"); } },
+        });
+        const success = scenario === "agree";
+        const skipped = scenario === "disabled" || scenario === "missing";
+        expect(primary.calls()).toBe(skipped ? 0 : 1);
+        expect(confirmation.calls()).toBe(["agree", "revoked", "disagree"].includes(scenario) ? 1 : 0);
+        expect(legacy.calls()).toBe(success ? 2 : 0);
+        if (!success) expect(listCandidates(f.root)).toHaveLength(0);
+        expect(result.applied_ops).toBe(success ? 1 : 0);
+        expect(loadActiveRecords(f.root)).toHaveLength(success ? 1 : 0);
+        expect(readCanonicalGeneration(f.root)).toBe(success ? 1 : 0);
+        if (scenario === "revoked") expect(result.reason).toBe("hybrid_state_changed");
+      } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+    });
+  }
+});
+
+test("hybrid apply reports writer contention and preserves the other writer's lock", async () => {
+  const f = fixture(true);
+  const lock = acquireGovernanceWriterLock(f.root, { transactionId: "competing_writer", now });
+  const typed = () => adapterFor(() => {
+    const { start, end, ...p } = assessed().propositions[0]!;
+    return { ...assessed(), propositions: [{ ...p, kind: "instruction" }] };
+  }).adapter;
+  const legacy = adapterFor();
+  try {
+    const result = await promoteHybridProjectInstruction({
+      root: f.root, projectId: f.projectId, now, original, adapter: legacy.adapter,
+      trustedTranscriptOptions: { trustedSessionDirs: [f.sessions] },
+      stillApproved: () => true, typedPrimary: typed(), typedConfirmation: typed(),
+      canonicalContextAdapter: { assess: async () => { throw new Error("expected empty context"); } },
+    });
+    expect(result).toMatchObject({ status: "candidate_created", reason: "hybrid_writer_busy",
+      candidates_created: 1, applied_ops: 0 });
+    expect(result.receipt).toBeUndefined();
+    expect(legacy.calls()).toBe(2);
+    expect(readGovernanceWriterLock(f.root)?.transaction_id).toBe("competing_writer");
+    expect(loadActiveRecords(f.root)).toHaveLength(0);
+    expect(readCanonicalGeneration(f.root)).toBe(0);
+    expect(listCandidates(f.root)).toHaveLength(1);
+  } finally {
+    lock.release();
+    rmSync(f.tmp, { recursive: true, force: true });
+  }
+});
+
+for (const order of ["valid-first", "conflict-first", "identical"]) {
+  test("automatic apply rejects duplicate source evidence after permit issuance: " + order, () => {
+      const f=fixture(true);
+      try{
+        const req=semanticRequest(original);
+        const plan=planSemanticCapture(original,validateSemanticProposal(req,assessed()),f.projectId);
+        expect(materializeSemanticCaptureCandidates(f.root,original,plan,f.projectId,now).created).toBe(1);
+        const candidate=listCandidates(f.root)[0]!, evidence=readEvidenceRecords(f.root)[0]!;
+        if(candidate.capture_source?.version!==2)throw Error("expected_v2_source");
+        const trustedTranscriptOptions={trustedSessionDirs:[f.sessions]};
+        expect(semanticAutoCurrentStateAllowsNewAdd(f.root,candidate)).toBe(true);
+        const supervised=curateInbox(f.root,{now,mode:"supervised",minEvidenceCount:1,trustedTranscriptOptions});
+        const op={...supervised.ops.find(o=>o.candidate_id===candidate.id)!,default_selected:true};
+        expect(op.record?.statement).toBe(instruction);
+        const patch:MemoryPatch={...supervised,patch_id:supervised.patch_id+"_mutation",mode:"auto",ops:[op]};
+        const input={original,first:plan,second:plan,candidate,evidence,projectId:f.projectId,
+          proposalGeneration:0,patch,op};
+        const permit=issueSemanticAutoPermit(input);
+        if(!permit)throw Error("expected_genuine_permit");
+        expect(permitsSemanticAutoOperation(permit,op,candidate,0)).toBe(true);
+        const duplicate = order === "identical" ? evidence : { ...evidence, source_turn_id: "foreign-turn" };
+        const rows = order === "conflict-first" ? [duplicate, evidence] : [evidence, duplicate];
+        writeFileSync(ensureMemoryDirs(f.root).memory.evidence, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+        expect(readEvidenceRecords(f.root)).toHaveLength(2);
+        expect(semanticAutoCurrentStateAllowsNewAdd(f.root, candidate)).toBe(false);
+        const receipt = applyPatch(f.root, patch, { now, selectedOpIds: [op.op_id],
+          expectedGeneration: 0, semanticAutoPermit: permit, trustedTranscriptOptions });
+        expect(receipt.applied_ops).toHaveLength(0);
+        expect(loadActiveRecords(f.root)).toHaveLength(0);
+        expect(readCanonicalGeneration(f.root)).toBe(0);
+        expect(readEvidenceRecords(f.root)).toEqual(rows);
+      } finally { rmSync(f.tmp, { recursive: true, force: true }); }
+  });
+}

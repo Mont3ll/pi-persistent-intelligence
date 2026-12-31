@@ -1,3 +1,4 @@
+import {transportHost,type SyntheticTransport} from "./semantic-promotion-transport";
 import { Type } from "@sinclair/typebox";
 import { readFileSync, watch as fsWatch } from "node:fs";
 import { join } from "node:path";
@@ -25,7 +26,7 @@ import { actionsFromAgentMessages } from "./capture-activity";
 import { processCaptureTurn } from "./capture-coordinator";
 import { promoteSemanticTurnAutomatically } from "./semantic-auto-promote";
 import { configuredSemanticAutoAdapter, configuredTypedReviewAdapter, resolvePersistedSemanticUserTurn, type SemanticSessionManager } from "./semantic-host-capture";
-import {typedReviewEnabled,enqueueTypedReview,drainTypedReview,typedReviewStatus} from "./semantic-review-queue";
+import {bindSyntheticSessionPolicy,type SyntheticHostPromotion,runSyntheticPromotionCheckpoint,enqueueSyntheticHostTurn,typedReviewEnabled,enqueueTypedReview,drainTypedReview,typedReviewStatus} from "./semantic-review-queue";
 import { resolveProjectIdentity } from "./profile";
 import { isSyntheticCaptureContext } from "./capture-intent";
 import { resolveCaptureSessionIdentity } from "./capture-provenance";
@@ -72,6 +73,10 @@ export function buildApplyReceiptNotification(applied: MemoryPatch, selectedOpId
 }
 
 type LifecycleDependencies = {
+  /** Only supplied by isolated synthetic hosts. The extension entry point omits this. */
+  syntheticPromotion?: SyntheticHostPromotion;
+  syntheticTransport?: SyntheticTransport;
+  requireSyntheticPolicy?: boolean;
   nowIso(): string;
   extractText(content: unknown): string;
   extractMessageModel(message: any): string | null;
@@ -80,11 +85,52 @@ type LifecycleDependencies = {
 };
 
 export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState, dependencies: LifecycleDependencies) {
+  const supplied=dependencies.syntheticTransport;
+  const transport=supplied && Object.freeze({...supplied,worker:Object.freeze({...supplied.worker}),
+    target:Object.freeze({...supplied.target})});
+  if(transport){
+    if(dependencies.syntheticPromotion)throw Error("ambiguous_synthetic_host");
+    dependencies={...dependencies,requireSyntheticPolicy:true,
+      syntheticPromotion:transportHost(transport)};
+  }
   // No repeated provider calls for the same persisted message in one
   // extension lifetime; normal candidate/evidence replays remain idempotent.
   const semanticTurnsSeen = new Set<string>();
   let reviewEpoch=0, reviewRunning=false, typedSession=false;
-  function kickReview(ctx?:CommandUiContext){
+  // Epochs invalidate existing work. A closed session also rejects new events
+  // that would otherwise capture the post-shutdown epoch as if it were live.
+  const requirePolicy=dependencies.requireSyntheticPolicy===true;
+  let sessionPolicy:()=>boolean=()=>!requirePolicy;
+  let sessionClosed=false;
+  const live=(epoch:number)=>!sessionClosed && epoch===reviewEpoch;
+  function boundHost(){
+    if(sessionClosed)return;
+    const host=dependencies.syntheticPromotion;
+    if(!host || isChildProcess()) return;
+    const worker=host.worker, epoch=reviewEpoch;
+    const {root,projectId}=worker;
+    const active=()=>live(epoch) && dependencies.syntheticPromotion===host
+      && state.root===root && resolveProjectIdentity(state.sessionCwd).project_id===projectId
+      && (worker.lane==="fact" ? typedReviewEnabled(root) : !typedSession);
+    if(!active()) return;
+    const check=sessionPolicy;
+    if(transport)return transportHost(transport,()=>active() && check());
+    return {...host,worker:{...worker,approved:()=>active() && worker.approved()===true && check()}};
+  }
+  let syntheticTail=Promise.resolve();
+  function kickReview(ctx:CommandUiContext|undefined, originatingEpoch:number){
+    if(!live(originatingEpoch))return;
+    if(dependencies.syntheticPromotion){
+      const epoch=reviewEpoch;
+      syntheticTail=syntheticTail.then(async()=>{
+        if(!live(epoch))return;
+        const host=boundHost();
+        if(!host)return;
+        const result=await runSyntheticPromotionCheckpoint(host,dependencies.nowIso);
+        if(epoch===reviewEpoch && ctx?.hasUI)ctx.ui.notify("Synthetic promotion: "+result,"info");
+      }).catch(()=>{if(epoch===reviewEpoch && ctx?.hasUI)ctx.ui.notify("Synthetic promotion held. Inspect promotion-status.","warning");});
+      return;
+    }
     if(reviewRunning||isChildProcess()||!typedReviewEnabled(state.root))return;
     const root=state.root,epoch=reviewEpoch;
     let projectId:string;
@@ -95,7 +141,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
     // Do not await a provider in an interactive lifecycle callback. The
     // bounded transcript lookup is still synchronous local work.
     void Promise.resolve().then(()=>drainTypedReview({root,projectId,now:dependencies.nowIso,adapter:configured.adapter,
-      stillApproved:()=>reviewEpoch===epoch&&state.root===root&&resolveProjectIdentity(state.sessionCwd).project_id===projectId&&configured.stillApproved()})).then(result=>{
+      stillApproved:()=>live(epoch)&&state.root===root&&resolveProjectIdentity(state.sessionCwd).project_id===projectId&&configured.stillApproved()})).then(result=>{
       if(reviewEpoch===epoch&&ctx?.hasUI){
         const status=typedReviewStatus(root);
         ctx.ui.notify("Typed review queue: "+result+"; reserved "+status.reserved+"/"+status.limit+". /memory-semantic-queue","info");
@@ -104,7 +150,16 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
   }
   return {
     sessionStart: async (_event: any, ctx: CommandUiContext) => {
-      reviewEpoch++;
+      const eventEpoch=++reviewEpoch;
+      sessionClosed=false;
+      sessionPolicy=()=>!requirePolicy;
+      if(requirePolicy){
+        const worker=dependencies.syntheticPromotion?.worker;
+        if(worker && !isChildProcess()){
+          const bound=bindSyntheticSessionPolicy(worker);
+          sessionPolicy=()=>dependencies.syntheticPromotion?.worker===worker && bound();
+        }
+      }
       semanticTurnsSeen.clear();
       // Resolve state.root from cwd settings.json (localPath cascade)
       const newRoot = resolveRoot(ctx.cwd);
@@ -123,6 +178,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       typedSession=typedReviewEnabled(state.root);
       state.inboxOverlayShown = false;  // reset per session
       await setupQmd(state.root);
+      if(!live(eventEpoch))return;
 
       // ── Session index sync ────────────────────────────────────────────
       try {
@@ -141,7 +197,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       // candidates and ONLY with explicit source-aware auto curation enabled.
       // No timers, legacy backfill, or relaxed eligibility. The apply boundary
       // independently revalidates the original source and governs every write.
-      if (!isChildProcess() && !typedReviewEnabled(state.root)) {
+      if (!dependencies.syntheticPromotion && !isChildProcess() && !typedReviewEnabled(state.root)) {
         try {
           const retry = retryVerifiedSourceCandidatesAtSessionStart(state.root, {
             now: dependencies.nowIso(),
@@ -252,6 +308,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
         // File-watch for instant detection of new session files
         try {
           const { homedir } = await import("node:os");
+          if(!live(eventEpoch))return;
           const sessDirs = [join(homedir(), ".pi", "agent", "sessions")];
           for (const dir of sessDirs) {
             try {
@@ -284,8 +341,9 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
         }, SESSION_SYNC_INTERVAL_MS);
       }
 
+      if(!live(eventEpoch))return;
       if (ctx.hasUI) ctx.ui.notify("Persistent Intelligence ready", "info");
-      kickReview(ctx);
+      kickReview(ctx,eventEpoch);
 
       // ── Version update check ──────────────────────────────────────────
       // Check npm registry for a newer version once per session, non-blocking.
@@ -460,6 +518,8 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       };
     },
     agentEnd: async (event: any, ctx?: CommandUiContext & { sessionManager?: SemanticSessionManager }) => {
+      if(sessionClosed)return;
+      const eventEpoch=reviewEpoch;
       let sawObservableOutcome = false;
       const eventMessages = (event.messages as any[]) ?? [];
       const captureActions = actionsFromAgentMessages(eventMessages, state.sessionCwd);
@@ -467,9 +527,10 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       const captureSessionId = identity.session_id;
       const typedEnabled = typedReviewEnabled(state.root);
       typedSession ||= typedEnabled;
-      const semanticEnabled = !typedSession && loadConfig(state.root).curator.semanticAuto === "guarded-project";
+      const semanticEnabled = !dependencies.syntheticPromotion && !typedSession && loadConfig(state.root).curator.semanticAuto === "guarded-project";
       const semanticAdapter = semanticEnabled ? configuredSemanticAutoAdapter() : null;
       for (const [messageIndex, msg] of eventMessages.entries()) {
+        if(!live(eventEpoch))return;
         if (msg.role === "user" && !msg.customType) {
           const text = dependencies.extractText(msg.content);
           if (text.trim() && !isSyntheticCaptureContext(text)) {
@@ -505,7 +566,19 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
                 });
               }
             }
-            if (typedEnabled && !isChildProcess()) {
+            if (dependencies.syntheticPromotion) {
+              try {
+                const host=boundHost(), manager=ctx?.sessionManager;
+                const turn=host && identity.identity_quality==="observed_session_id"
+                  && manager?.getSessionId?.()===captureSessionId
+                  ? resolvePersistedSemanticUserTurn(manager,msg) : null;
+                if(host && turn && host.worker.approved()){
+                  const original={sessionId:captureSessionId,turnId:turn.turnId,text:turn.text};
+                  const result=enqueueSyntheticHostTurn(host,original,dependencies.nowIso());
+                  if(ctx?.hasUI && result!=="queued" && result!=="existing")ctx.ui.notify("Synthetic source "+result,"warning");
+                }
+              } catch { if(ctx?.hasUI)ctx.ui.notify("Synthetic enqueue held.","warning"); }
+            } else if (typedEnabled && !isChildProcess()) {
               try{
                 const manager=ctx?.sessionManager;
                 const turn=identity.identity_quality==="observed_session_id"&&manager?.getSessionId?.()===captureSessionId?resolvePersistedSemanticUserTurn(manager,msg):null;
@@ -513,7 +586,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
                 if((result==="held"||result==="full")&&ctx?.hasUI)ctx.ui.notify("Typed review source "+result+"; no legacy capture fallback.","warning");
               }catch{if(ctx?.hasUI)ctx.ui.notify("Typed review enqueue failed; no legacy capture fallback.","warning");}
             }
-            if (!typedSession && !semanticAttempted) {
+            if (!dependencies.syntheticPromotion && !typedSession && !semanticAttempted) {
               // Without an explicitly authorized model or a real persisted
               // Pi entry ID, retain the legacy inbox route for manual review.
               // Generic v1 auto-curation is disabled below in semantic mode.
@@ -565,7 +638,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
           }
         }
       }
-      kickReview(ctx);
+      kickReview(ctx,eventEpoch);
       if (!sawObservableOutcome && loadConfig(state.root).reinforcement.neutralExposureEnabled) {
         try {
           const selected = JSON.parse((await import("node:fs")).readFileSync(ensureMemoryDirs(state.root).runtime.selected, "utf-8")) as import("./types").MemoryRecord[];
@@ -579,6 +652,8 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       }
     },
     sessionShutdown: async (event: any) => {
+      sessionClosed=true;
+      sessionPolicy=()=>false;
       reviewEpoch++;
       // Clear all timers and watchers
       if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
@@ -595,7 +670,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       const consolidationModel = dependencies.resolveConsolidationModel(state.lastObservedModel);
       let consolidationResult: ConsolidationResult | null = null;
 
-      if (!typedSession && !typedReviewEnabled(state.root) && state.pendingUserMessages.length >= 3) {
+      if (!dependencies.syntheticPromotion && !typedSession && !typedReviewEnabled(state.root) && state.pendingUserMessages.length >= 3) {
         consolidationResult = await runConsolidation(
           state.root, state.pendingUserMessages, state.pendingAssistantMessages,
           todayString(), state.sessionCwd, pi, consolidationModel.model,
@@ -627,7 +702,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
       // Guarded semantic mode only applies its own source-bound operation
       // at agentEnd. Never let generic v1 recurrence/bulk auto curation
       // authorize a semantic turn through the legacy evidence floor.
-      if (autoCurate !== "off" && cfg.curator.semanticAuto === "off" && !typedSession && !typedReviewEnabled(state.root)) {
+      if (!dependencies.syntheticPromotion && autoCurate !== "off" && cfg.curator.semanticAuto === "off" && !typedSession && !typedReviewEnabled(state.root)) {
         try {
           const vaultPath = cfg.vault.path ?? process.env.PI_VAULT_PATH;
           const patch = curateInbox(state.root, { now: dependencies.nowIso(), mode: "auto", vaultPath, governanceMode: cfg.governance.mode });

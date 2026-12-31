@@ -1,3 +1,4 @@
+import { consumeProjectFactPermit } from "./semantic-fact-promote";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { addMemoryRecordFromPatch, loadAllRecords, PATCH_APPLY_CONTEXT, updateMemoryRecord, redactMemoryRecordForPrivacyPurge } from "./store";
@@ -43,9 +44,13 @@ function applyDecision(root: string, op: PatchOp, generatedBy: MemoryPatch["gene
   if (op.op === "supersede" && (!op.target_id || !op.to_record)) return reject("malformed_operation", `Supersede operation ${op.op_id} is missing its target or replacement record.`);
   if (op.op === "reject_candidate" && !op.candidate_id) return reject("malformed_operation", `Reject-candidate operation ${op.op_id} is missing its candidate.`);
   const incoming = op.record ?? op.to_record;
+  const authorizedFact = mode === "auto" && explicitlySelected && generatedBy === "curator"
+    && op.op === "add" && op.default_selected === true && op.risk === "low"
+    && incoming?.memory_kind === "fact" && incoming.authority_plane === "belief"
+    && consumeProjectFactPermit(root, op, semanticAutoPermit, semanticAutoExpectedGeneration);
   if (incoming && (hasSemanticFactRecordLineage(incoming)
     || op.supportingEvidence?.some(ev => isSemanticFactEvidenceId(ev.id)))) {
-    if (op.op !== "add" || mode === "auto" || !explicitlySelected || generatedBy !== "curator"
+    if (op.op !== "add" || (mode === "auto" && !authorizedFact) || !explicitlySelected || generatedBy !== "curator"
       || !op.candidate_id || !listCandidates(root).some(c => c.id === op.candidate_id
         && c.status === "new" && c.evidence_refs.some(isSemanticFactEvidenceId))) {
       return reject("capture_policy_hold", "Semantic fact requires a source-bound explicitly selected curator add.");
@@ -95,7 +100,7 @@ function applyDecision(root: string, op: PatchOp, generatedBy: MemoryPatch["gene
       const currentEvidence = readEvidenceRecords(root);
       const semanticLineage = hasSemanticReviewLineage(candidate, currentEvidence);
       const semanticConfig = loadConfig(root);
-      const semanticAutoAllowed = semanticLineage
+      const semanticAutoAllowed = authorizedFact || semanticLineage
         && mode === "auto" && explicitlySelected
         && generatedBy === "curator"
         && semanticConfig.curator.semanticAuto === "guarded-project"

@@ -34,6 +34,11 @@ export function semanticAutoCurrentStateAllowsNewAdd(
   const source = candidate.capture_source;
   if (!semanticCandidateCoversWholeTurn(candidate)) return false;
   const evidence = readEvidenceRecords(root);
+  // Repeated inside the governed workspace. A first-match lookup cannot
+  // establish authority when more than one row claims the same identity.
+  const ref = candidate.evidence_refs[0];
+  if (candidate.evidence_refs.length !== 1 || !ref
+    || evidence.filter(row => row.id === ref).length !== 1) return false;
   if (candidate.evidence_refs.some(isSemanticReviewEvidenceId)
     || candidate.evidence_ids?.some(isSemanticReviewEvidenceId)
     || semanticTurnHasReviewEvidence(evidence, source.session_id, source.turn_id, source.original_message_sha256)
