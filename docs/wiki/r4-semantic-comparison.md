@@ -1,0 +1,9 @@
+# Paired semantic diagnostics v1
+
+This offline library prepares comparisons. No CLI, worker, provider or host invokes it automatically. Use reviewed synthetic data only. No inference is authorized. The arms contain source data and belong in restricted evidence.
+
+Call typedComparison(turn) or canonicalComparison(candidate, rules) from src/semantic-comparison.ts. Each returns arms and compare. Keep the original object to preserve the typed source anchor. Both arms contain identical serialized v1 payloads. The baseline supplement is empty. The challenge supplement is a separate system-instruction addition for a future independently approved evaluation. Do not append it to the hashed payload or modify the existing worker. The byte count covers the payload and supplement only, excluding common system instructions and framing.
+
+Provide compare(baseline, challenge) with independent samples, each containing its arm fingerprint and raw response string. A fingerprint identifies a plan, not a model execution or proof of independence. The report contains spans, labels and status without source text. A changed boundary yields separate unmatched rows. A changed instruction route can mean a missing span. Use the per-arm status before interpreting differences. Distinguish invalid fallback holds from valid relational holds.
+
+Use mismatches to identify authority, endorsement, time, scope and relation disagreements. Agreement is not evidence of correctness. Compare each arm separately to independently frozen labels, including omissions and invalid responses. No consensus, score threshold, automatic retry or authorization follows from this diagnostic. Historical PR67 cases are exposed regression data. Do not reuse their reservations. Fresh confirmation requires separately frozen inputs, gold, scoring and authorization before execution.
