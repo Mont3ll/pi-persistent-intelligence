@@ -1,3 +1,4 @@
+import {exchangeObserver} from "./semantic-exchange-accounting";
 import type { PromotionWorker, SyntheticHostPromotion } from "./semantic-review-queue";
 import type { SemanticAdapter } from "./semantic-assessment";
 
@@ -28,6 +29,8 @@ export function transportHost(input:SyntheticTransport, live:()=>boolean=()=>tru
   };
   const adapter=(stage:Stage):SemanticAdapter=>({assess:req=>send(stage,req)});
   async function send(stage:Stage, request:unknown, parent?:AbortSignal){
+    const record=exchangeObserver();
+    let invoked=false, received=false;
     const controller=new AbortController();
     const abort=()=>controller.abort();
     const allowed=()=>!controller.signal.aborted && !parent?.aborted && approved()
@@ -36,18 +39,27 @@ export function transportHost(input:SyntheticTransport, live:()=>boolean=()=>tru
     try {
       const json=JSON.stringify(request);
       if(Buffer.byteLength(json)>(stage==="canonical"?48000:36000) || !allowed())throw Error();
+      record?.("intent");
+      if(!allowed())throw Error();
       parent?.addEventListener("abort",abort,{once:true});
       const cancelled=new Promise<never>((_,reject)=>{
         controller.signal.addEventListener("abort",()=>reject(Error()),{once:true});
       });
       timer=setTimeout(abort,timeoutMs);
+      invoked=true;
       const response=await Promise.race([cancelled,exchange(stage,json,controller.signal)]);
+      received=true;
       if(!allowed() || typeof response!=="string" || Buffer.byteLength(response)>16000)throw Error();
       // Semantic adapters consume objects. The canonical validator owns decoding
       // and must receive the original bounded string, including whitespace.
-      if(stage==="canonical")return response;
-      return JSON.parse(response) as unknown;
-    } catch { throw Error("promotion_transport_unavailable"); }
+      const value:unknown=stage==="canonical"?response:JSON.parse(response);
+      record?.("returned");
+      return value;
+    } catch {
+      try { record?.(invoked ? (received?"discarded":"failed") : "denied"); }
+      catch { /* a durable intent without a terminal outcome remains unknown */ }
+      throw Error("promotion_transport_unavailable");
+    }
     finally {
       if(timer!==undefined)clearTimeout(timer);
       parent?.removeEventListener("abort",abort);

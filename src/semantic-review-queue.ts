@@ -1,3 +1,4 @@
+import {observeExchange} from "./semantic-exchange-accounting";
 import {createHash} from "node:crypto";
 import {closeSync,existsSync,lstatSync,mkdirSync,openSync,realpathSync} from "node:fs";
 import {join} from "node:path";
@@ -157,7 +158,7 @@ async function processReview(options:DrainOptions, bridge?:{worker:PromotionWork
    if(!dispatchSource||dispatchSource.text!==original.text||scanSecrets(dispatchSource.text).findings.length!==0
      ||!stillApproved()||!limit(root)||sourceBlocked(root,job)||withDb(root,db=>used(db)>limit(root),false)!==false){finish("held","admission_changed");return "held";}
    let raw:unknown;
-   try{raw=await adapter.assess(req);}catch{finish("failed","assessor_unavailable");return "failed";}
+   try{raw=await measured(root,job.id,"review",()=>adapter.assess(req));}catch{finish("failed","assessor_unavailable");return "failed";}
    const inspected=inspectTypedSemanticProposal(req,raw),review=inspected.review;
    if(review.status!=="proposal_only"){
     finish("held",inspected.diagnostic==="accepted"?"assessment_held":"assessment_"+inspected.diagnostic);
@@ -385,10 +386,10 @@ export async function drainPromotion(options: PromotionWorker): Promise<string> 
     if (denied) throw Error(denied);
   }
   const meter = (adapter: SemanticAdapter, stage: string): SemanticAdapter => ({
-    async assess(req) { reserve(stage); return adapter.assess(req); },
+    async assess(req) { reserve(stage); return measured(root,job.id,stage,()=>adapter.assess(req)); },
   });
   const canonical: CanonicalContextAdapter = {
-    async assess(req,signal) { reserve("canonical"); return w.canonical.assess(req,signal); },
+    async assess(req,signal) { reserve("canonical"); return measured(root,job.id,"canonical",()=>w.canonical.assess(req,signal)); },
   };
   try {
     const turn = resolveQueuedSemanticTurn(job,w.trustedTranscriptOptions);
@@ -409,7 +410,7 @@ export async function drainPromotion(options: PromotionWorker): Promise<string> 
       const adapter: SemanticAdapter = { async assess(req) {
         if (++n > 2) throw Error("guarded_limit");
         reserve("guarded_" + n);
-        return w.guarded!.assess(req);
+        return measured(root,job.id,"guarded_"+n,()=>w.guarded!.assess(req));
       }};
       result = await promoteHybridProjectInstruction({...common,original:turn,typedPrimary:primary,
         typedConfirmation:confirmation,canonicalContextAdapter:canonical,adapter,stillApproved:current});
@@ -501,4 +502,45 @@ export function promotionPreflight(root:string, project:string) {
       return {eligible,reviewLimit,cap:tables?promotionCap(db):0,reserved:tables?promotionUsage(db):0,reviewReserved:used(db)};
     }finally{db.close();}
   });
+}
+
+// Reservations remain authoritative. No inference of dispatch from an attempt.
+function measured<T>(root:string,id:string,stage:string,invoke:()=>Promise<T>){
+  const store=factStoreIdentity(root);
+  return observeExchange(event=>{
+    if(!store || factStoreIdentity(root)!==store)throw Error("exchange_store_changed");
+    const changed=withDb(root,db=>tx(db,()=>{
+      db.exec(`CREATE TABLE IF NOT EXISTS exchange_events(
+        job TEXT NOT NULL,stage TEXT NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(job,stage))`);
+      if(event==="intent" || event==="denied"){
+        if(event==="denied" && db.query("UPDATE exchange_events SET outcome='denied' WHERE job=? AND stage=? AND outcome='intent'").run(id,stage).changes===1)return true;
+        const active=stage==="review"
+          ? db.query("SELECT 1 FROM jobs WHERE id=? AND state='started' AND ownerPid=? AND attempts=1").get(id,process.pid)
+          : db.query("SELECT 1 FROM promotions p JOIN promotion_calls c ON c.job=p.id WHERE p.id=? AND c.stage=? AND p.state='started' AND p.ownerPid=?").get(id,stage,process.pid);
+        if(!active)return false;
+        return db.query("INSERT INTO exchange_events VALUES(?,?,?)").run(id,stage,event).changes===1;
+      }
+      return db.query("UPDATE exchange_events SET outcome=? WHERE job=? AND stage=? AND outcome='intent'")
+        .run(event,id,stage).changes===1;
+    }),false);
+    if(!changed)throw Error("exchange_accounting_unavailable");
+  },invoke);
+}
+
+export function exchangeStatus(root:string){
+  const empty=()=>({reviewReserved:0,promotionReserved:0,unobserved:0,byStage:[] as Array<{stage:string;outcome:string;count:number}>});
+  return withDb(root,db=>tx(db,()=>{
+    const result=empty();
+    const table=(name:string)=>!!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+    result.reviewReserved=used(db);
+    result.promotionReserved=table("promotion_calls")?promotionUsage(db):0;
+    if(table("exchange_events")){
+      result.byStage=db.query("SELECT stage,outcome,count(*) AS count FROM exchange_events GROUP BY stage,outcome ORDER BY stage,outcome").all() as typeof result.byStage;
+      if(result.byStage.some(row=>!["review","primary","confirmation","guarded_1","guarded_2","canonical"].includes(row.stage)
+        || !["intent","denied","returned","discarded","failed"].includes(row.outcome)))throw Error("invalid_exchange_status");
+    }
+    result.unobserved=result.reviewReserved+result.promotionReserved-result.byStage.reduce((sum,row)=>sum+row.count,0);
+    if(result.unobserved<0)throw Error("invalid_exchange_status");
+    return result;
+  }),false)??empty();
 }

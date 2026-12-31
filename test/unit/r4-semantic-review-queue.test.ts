@@ -5,7 +5,7 @@ import {join} from "node:path";
 import {defaultConfig} from "../../src/config";
 import {ensureMemoryDirs} from "../../src/paths";
 import {resolveProjectIdentity} from "../../src/profile";
-import {enqueueTypedReview,drainTypedReview,typedReviewStatus,discardPendingTypedReview,acknowledgeInterruptedTypedReview} from "../../src/semantic-review-queue";
+import {exchangeStatus,enqueueTypedReview,drainTypedReview,typedReviewStatus,discardPendingTypedReview,acknowledgeInterruptedTypedReview} from "../../src/semantic-review-queue";
 import {listCandidates} from "../../src/inbox";
 import {readEvidenceRecords} from "../../src/evidence";
 import {loadActiveRecords} from "../../src/store";
@@ -329,3 +329,33 @@ for (const scenario of ["fact","budget","instruction","revoked","busy","late_fac
     } finally { f.close(); }
   });
 }
+
+import {transportHost} from "../../src/semantic-promotion-transport";
+test("exchange status separates offline review results from unobserved reservations",async()=>{
+  const f=fixture();
+  const settings={PI_R4_PI_PROVIDER:"fixture",PI_R4_PI_MODEL:"fixture",PI_R4_TYPED_DESTINATION:"offline",PI_R4_TYPED_RETENTION:"none"};
+  const prior=Object.keys(settings).map(k=>[k,process.env[k]] as const);
+  try{
+    Object.assign(process.env,settings);
+    expect(exchangeStatus(f.root).reviewReserved).toBe(0);
+    const host=transportHost({worker:{root:f.root,projectId:f.projectId,lane:"fact",maxAssessments:3,
+      experimentalSyntheticOnly:true,approved:()=>true},
+      target:{provider:"fixture",model:"fixture",destination:"offline",retention:"none"},
+      timeoutMs:1000,approveCanonicalContext:()=>false,
+      exchange:async(_,json)=>JSON.stringify(proposal(JSON.parse(json)))});
+    const turns=[f.turn("exchange",fact),f.turn("legacy",instruction)];
+    f.transcript(turns);
+    f.enqueue(turns[0]!);
+    expect(await drainTypedReview(f.opts(host.review!))).toBe("complete");
+    f.enqueue(turns[1]!);
+    await drainTypedReview(f.opts());
+    const status=exchangeStatus(f.root);
+    expect(status.reviewReserved).toBe(2);
+    expect(status.unobserved).toBe(1);
+    expect(status.byStage).toEqual([{stage:"review",outcome:"returned",count:1}]);
+    expect(exchangeStatus(f.root)).toEqual(status);
+  }finally{
+    for(const [k,v] of prior)if(v===undefined)delete process.env[k];else process.env[k]=v;
+    f.close();
+  }
+});
