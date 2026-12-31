@@ -62,7 +62,7 @@ test("nonempty canonical exchange preserves wire text for the strict scorer",()=
     appliesWhen:[],doesNotApplyWhen:[],exceptions:[],
   }]);
   input.approveCanonicalContext=()=>true;
-  const relations=[{ref:"r1",relation:"unrelated"}];
+  const relations=[{ref:"r1",relation:"unrelated"}] as const;
   const reply={version:1,contextHash:request.contextHash,relations};
   let wire=" "+JSON.stringify(reply)+"\n";
   input.exchange=async()=>wire;
@@ -71,7 +71,7 @@ test("nonempty canonical exchange preserves wire text for the strict scorer",()=
   const raw=await receive();
   expect(raw).toBe(wire);
   expect(validateCanonicalRelations(request,raw)).toEqual(relations);
-  const conflict=[{ref:"r1",relation:"contradicts"}];
+  const conflict=[{ref:"r1",relation:"contradicts"}] as const;
   wire=JSON.stringify({...reply,relations:conflict});
   expect(validateCanonicalRelations(request,await receive())).toEqual(conflict);
   for(const invalid of ["malformed",JSON.stringify({...reply,contextHash:"wrong"}),
