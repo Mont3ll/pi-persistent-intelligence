@@ -51,6 +51,7 @@ async function preflightSdk(){
 const MAX_REQUEST_BYTES = 36_000;
 const MAX_MODEL_OUTPUT = 64 * 1024;
 const MODEL_TIMEOUT_MS = 15_000;
+import {parsePairedDispatch} from "../src/semantic-paired-dispatch";
 import {systemInstruction,canonicalInstruction} from "../src/semantic-projection";
 
 function assertInput(raw: unknown): asserts raw is SemanticRequest {
@@ -75,7 +76,9 @@ async function run(): Promise<void> {
   }
   if(args.length===1&&args[0]==="--subscription-preflight"){await preflightSdk();return;}
   const subscription=args[0]==="--subscription";
-  const mode=subscription?args.slice(1):args;
+  const paired=subscription && args.length===3 && args[1]==="--paired-v1"
+    ?parsePairedDispatch(readFileSync(0),args[2]!) : undefined;
+  const mode=paired?[paired.kind==="canonical"?"--canonical":"--typed-quote-v1"]:subscription?args.slice(1):args;
   const canonical=mode.length===1 && mode[0]==="--canonical";
   const quoteOnly:SubscriptionPropositionMode=subscription&&mode.length===1&&mode[0]==="--typed-quote-v1"
     ?"quotes-typed-v1":subscription&&mode.length===1&&mode[0]==="--quote-v2"
@@ -89,7 +92,7 @@ async function run(): Promise<void> {
   if (subscription ? (!!apiKey||provider!==SUBSCRIPTION_PROVIDER||modelId!==SUBSCRIPTION_MODEL||!process.env.PI_R4_SUBSCRIPTION_AUTH_FILE) : !apiKey)
     throw new Error("explicit_model_credential_required");
   failureCode="request_invalid";
-  const bytes = readFileSync(0);
+  const bytes = paired ? Buffer.from(paired.payload) : readFileSync(0);
   if (bytes.byteLength > (canonical ? CANONICAL_CONTEXT_MAX_BYTES : MAX_REQUEST_BYTES)) throw new Error("request_too_large");
   const input = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   let parsed: unknown;
@@ -101,7 +104,9 @@ async function run(): Promise<void> {
     assertInput(parsed);
     if(subscription)parsed=parseSubscriptionPropositionRequest(parsed,quoteOnly);
   }
-  const selectedSystemInstruction=canonical ? canonicalInstruction : systemInstruction;
+  const selectedSystemInstruction=paired?.system ?? (canonical ? canonicalInstruction : systemInstruction);
+  const promptPayload=JSON.stringify(canonicalRequest ?? parsed);
+  if(paired && paired.payload!==promptPayload)throw Error("paired_payload_changed");
 
   // Optional SDK import: not loaded in normal PI extension/runtime paths.
   const sdkPackage = SDK_PACKAGE;
@@ -111,7 +116,7 @@ async function run(): Promise<void> {
   // pi-ai/compat shim and a second, potentially divergent model registry.
   failureCode="credential_unavailable";
   const credentials=subscription?subscriptionCredentials(process.env.PI_R4_SUBSCRIPTION_AUTH_FILE!):undefined;
-  const guard=credentials?installSubscriptionFetchGuard(credentials,JSON.stringify(canonicalRequest??parsed),selectedSystemInstruction):undefined;
+  const guard=credentials?installSubscriptionFetchGuard(credentials,promptPayload,selectedSystemInstruction):undefined;
   observedGuard=guard;
   failureCode="sdk_unavailable";
   const sdk = await import(sdkPackage);
@@ -197,7 +202,7 @@ async function run(): Promise<void> {
       catch { /* the deadline remains latched */ }
     }, subscription?45_000:MODEL_TIMEOUT_MS);
     failureCode="prompt_failed";
-    await session.prompt(JSON.stringify(canonicalRequest ?? parsed));
+    await session.prompt(promptPayload);
     failureCode="completion_incomplete";
     // The inference lifetime ends with prompt completion, not with JSON
     // serialization; preserve any deadline already latched by the timer.

@@ -16,7 +16,7 @@ export const sha256 = (text:string|Buffer)=>createHash("sha256").update(text).di
 
 // The worker independently rebuilds a permitted arm from the unchanged payload.
 // No free-form system text, model selection, gold, or response enters this frame.
-export function projectOfflineArm(wire:string) {
+export function resolvePairedArm(wire:string) {
   if(Buffer.byteLength(wire)>128000)throw Error("frame_limit");
   const {kind,role,payload,systemSupplement}=JSON.parse(wire);
   if((kind!=="typed" && kind!=="canonical") ||
@@ -32,8 +32,14 @@ export function projectOfflineArm(wire:string) {
   const arm=role==="baseline"?pair.arms.baseline:pair.arms.challenge;
   if(arm.payload!==payload || arm.supplement!==systemSupplement)throw Error("projection_mismatch");
   const system=arm.supplement?base+"\n"+arm.supplement:base;
-  return Object.freeze({kind:kind as "typed"|"canonical",role:arm.role,fingerprint:arm.fingerprint,
-    payloadHash:sha256(payload),systemHash:sha256(system),frameHash:sha256(wire),
+  return Object.freeze({system,payload:arm.payload,kind:kind as "typed"|"canonical",role:arm.role,fingerprint:arm.fingerprint,
+    frameHash:sha256(wire)});
+}
+
+export function projectOfflineArm(wire:string) {
+  const {system,payload,kind,role,fingerprint,frameHash}=resolvePairedArm(wire);
+  return Object.freeze({kind,role,fingerprint,
+    payloadHash:sha256(payload),systemHash:sha256(system),frameHash,
     payloadBytes:Buffer.byteLength(payload),systemBytes:Buffer.byteLength(system),
     frameBytes:Buffer.byteLength(wire)});
 }
