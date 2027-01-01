@@ -19,3 +19,7 @@ One exclusive directory per mode and plan in this registry. Changing approval or
 inspectCampaign(cases, config) never dispatches. A start without a committed end is unresolved even if a result file exists. A failure seal records an incomplete run. A missing tail leaves a run unsealed. Preserve malformed or truncated records for owner reconciliation. A crash before initial metadata publication may leave a consumed directory requiring manual inspection. Protect result files, synthetic traces and residual temporary directories. The chain detects inconsistency against retained evidence, not wholesale rewriting or truncation without an independent tail.
 
 Reported token sums cover validated returns only. Failed or interrupted attempts have unknown consumption. The PR75 report keeps full denominators. Historical useful-route reconciliation, independent provenance and fresh confirmation remain separate gates. No scores authorize memory operations.
+
+## Worker and replay representations
+
+The campaign retains the exact worker envelope and hashes the original bytes. For typed scoring it rebuilds the anchored request and verifies the normalized proposition offsets, source identity and diagnostic before projecting only the six quote fields into PR75 replay. Invalid evidence receives no semantic credit. Valid abstentions remain abstentions. Canonical responses remain serialized text. Replay sample hashes identify the scoring representation and may differ from the stored worker result hashes.

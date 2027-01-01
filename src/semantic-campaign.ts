@@ -1,3 +1,4 @@
+import {semanticRequest,inspectTypedSemanticProposal} from "./semantic-assessment";
 import {spawnSync} from "node:child_process";
 import {closeSync,constants,fsyncSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,
   readdirSync,realpathSync,rmSync,writeFileSync} from "node:fs";
@@ -113,9 +114,25 @@ function authorize(a:CampaignApproval,p:ReturnType<typeof prepare>){
     !Number.isSafeInteger(a.expiresAt)||a.expiresAt<=Date.now())throw Error("campaign_approval");
 }
 
-function decode(raw:string,kind:string){
+// Only the replay sample changes representation. Retain exact worker bytes in the journal.
+export function typedReplayResponse(payload:string,response:unknown,diagnostic:string|undefined){
+  const {sessionId,turnId,text}=JSON.parse(payload).source;
+  const req=semanticRequest({sessionId,turnId,text},"quotes-typed-v1");
+  if(JSON.stringify(req)!==payload)throw Error("campaign_typed_payload");
+  const checked=inspectTypedSemanticProposal(req,response,"normalized");
+  if(checked.diagnostic!==diagnostic)return "{}";
+  if(checked.diagnostic==="model_abstained")return JSON.stringify(response);
+  if(checked.review.status!=="proposal_only")return "{}";
+  const propositions=checked.review.result.propositions.map(
+    ({quote,kind,scope,endorsement,disposition,duration})=>
+      ({quote,kind,scope,endorsement,disposition,duration}));
+  return JSON.stringify({version:1,sourceHash:req.source.hash,outcome:"proposed",propositions});
+}
+
+function decode(raw:string,task:ReturnType<typeof prepareReplay>["tasks"][number]){
   const result=readSubscriptionResult(JSON.parse(raw));
-  const response=kind==="canonical"?result.response:encode(result.response);
+  const response=task.kind==="canonical"?result.response:
+    typedReplayResponse(task.payload,result.response,result.diagnostic);
   if(typeof response!=="string")throw Error("campaign_response");
   return {response,telemetry:result.telemetry};
 }
@@ -150,7 +167,7 @@ export function executeCampaign(cases:Cases,c:CampaignConfig,approval:CampaignAp
           ...(preload===null?{}:{TRACE:join(dir,n+".synthetic-trace")})}});
       if(!child.error&&child.status===0&&child.stdout.length<=m.limits.maxOutputBytes){
         const text=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(child.stdout);
-        decode(text,arm.kind);
+        decode(text,p.run.tasks[n-1]);
         raw=text;
       }
     }catch{ /* An uncertain exchange still consumes its reservation. */ }
@@ -205,7 +222,7 @@ export function inspectCampaign(cases:Cases,c:CampaignConfig){
     if(!files.delete(n+".result")||typeof raw!=="string"||sha256(raw)!==end.response||
        Buffer.byteLength(raw)>m.limits.maxOutputBytes)throw Error("campaign_result");
     outputBytes+=Buffer.byteLength(raw);
-    const {response,telemetry}=decode(raw,arm.kind);
+    const {response,telemetry}=decode(raw,run.tasks[n-1]);
     samples.push({id:arm.id,plan:run.plan,role:arm.role,fingerprint:arm.fingerprint,response});
     attempts.push({ordinal:n,state:"returned",elapsedMs,telemetry});
   }

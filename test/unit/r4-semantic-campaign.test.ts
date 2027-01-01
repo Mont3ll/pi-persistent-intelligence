@@ -3,7 +3,7 @@ import {mkdtempSync,realpathSync,rmSync,writeFileSync,existsSync} from "node:fs"
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {typedComparison,canonicalComparison} from "../../src/semantic-comparison";
-import {campaignManifest,executeCampaign,inspectCampaign,type CampaignConfig} from "../../src/semantic-campaign";
+import {typedReplayResponse,campaignManifest,executeCampaign,inspectCampaign,type CampaignConfig} from "../../src/semantic-campaign";
 const turn={sessionId:"benchmark-session",turnId:"case-1",text:"The kiln uses steam."};
 const sourceHash=JSON.parse(typedComparison(turn).arms.baseline.payload).source.hash;
 const typed=JSON.stringify({version:1,sourceHash,outcome:"proposed",propositions:[
@@ -71,3 +71,28 @@ test("failure consumes one attempt and cannot be replayed",()=>fixture((c,auth)=
   writeFileSync(join(dir,"1.start"),"{}");
   expect(()=>inspectCampaign(cases,c)).toThrow("campaign_start");
 }));
+
+test("normalized worker evidence scores both arms without changing offsets on disk",()=>{
+  const input={...turn,text:"🧭 The kiln uses steam."};
+  const pair=typedComparison(input);
+  const {payload}=pair.arms.baseline;
+  const gold={...JSON.parse(typed),sourceHash:JSON.parse(payload).source.hash};
+  const item={...gold.propositions[0],start:3,end:input.text.length};
+  const worker={...gold,propositions:[item]};
+  const original=JSON.stringify(worker);
+  const response=typedReplayResponse(payload,worker,"accepted");
+  expect(JSON.parse(response)).toEqual(gold);
+  const scored=pair.compare({fingerprint:pair.arms.baseline.fingerprint,response},
+    {fingerprint:pair.arms.challenge.fingerprint,response});
+  expect(scored.baseline).toBe("valid");
+  expect(scored.challenge).toBe("valid");
+  expect(JSON.stringify(worker)).toBe(original);
+  for(const invalid of [gold,{...worker,sourceHash:"bad"},
+    ...[{start:2},{end:item.end-1},{extra:true},{quote:"wrong"}].map(x=>
+      ({...worker,propositions:[{...item,...x}]}))]){
+    expect(typedReplayResponse(payload,invalid,"accepted")).toBe("{}");
+  }
+  expect(typedReplayResponse(payload,worker,"model_abstained")).toBe("{}");
+  const abstain={...gold,outcome:"abstain",propositions:[]};
+  expect(JSON.parse(typedReplayResponse(payload,abstain,"model_abstained"))).toEqual(abstain);
+});
