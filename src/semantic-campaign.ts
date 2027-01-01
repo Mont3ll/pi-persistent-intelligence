@@ -185,6 +185,13 @@ export function executeCampaign(cases:Cases,c:CampaignConfig,approval:CampaignAp
 // Inspection has no dispatch or repair capability. An interrupted publication
 // with malformed bytes fails closed and must be reconciled from preserved files.
 export function inspectCampaign(cases:Cases,c:CampaignConfig){
+  return inspectCampaignEvidence(cases,c).summary;
+}
+
+// Restricted scoring input. Retain normalized typed worker evidence separately
+// from the quote-form sample without rereading files after validation.
+export function inspectCampaignEvidence(cases:Cases,c:CampaignConfig){
+  const predictions:Array<{ordinal:number;response:unknown}>=[];
   const {dir,run,manifest:m,identity}=prepare(cases,c);
   privateDir(dir);
   if(digest(read(dir,"manifest"))!==identity)throw Error("campaign_manifest");
@@ -223,6 +230,8 @@ export function inspectCampaign(cases:Cases,c:CampaignConfig){
        Buffer.byteLength(raw)>m.limits.maxOutputBytes)throw Error("campaign_result");
     outputBytes+=Buffer.byteLength(raw);
     const {response,telemetry}=decode(raw,run.tasks[n-1]);
+    const worker=readSubscriptionResult(JSON.parse(raw));
+    predictions.push({ordinal:n,response:arm.kind==="typed"&&response==="{}"?{}:worker.response});
     samples.push({id:arm.id,plan:run.plan,role:arm.role,fingerprint:arm.fingerprint,response});
     attempts.push({ordinal:n,state:"returned",elapsedMs,telemetry});
   }
@@ -233,7 +242,8 @@ export function inspectCampaign(cases:Cases,c:CampaignConfig){
   const residual=[...files];
   if(residual.some(f=>!/^tmp-[a-zA-Z0-9]+$/.test(f)&&
     !(m.mode==="synthetic"&&/^\d+\.synthetic-trace$/.test(f))))throw Error("campaign_extra");
-  return {identity,mode:m.mode,complete,sealed,residual,reserved:attempts.length,outputBytes,attempts,
+  const summary={identity,mode:m.mode,complete,sealed,residual,reserved:attempts.length,outputBytes,attempts,
     reportedTokens:attempts.reduce((n,a)=>n+(a.telemetry?.usage.totalTokens??0),0),
     charges:null,report:run.score(samples)};
+  return {summary,predictions};
 }
