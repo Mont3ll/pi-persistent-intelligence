@@ -55,7 +55,7 @@ const PEM_END = "END (?:RSA |EC |DSA |)?" + KEY_BLOCK_LABEL;
 const PATTERNS: PatternDef[] = [
   { kind: "ssh_private_key", confidence: "high", priority: 100, pattern: new RegExp("-----" + OPENSSH_BEGIN + "-----[\\s\\S]*?-----" + OPENSSH_END + "-----", "g") },
   { kind: "private_key_pem", confidence: "high", priority: 95, pattern: new RegExp("-----" + PEM_BEGIN + "-----[\\s\\S]*?-----" + PEM_END + "-----", "g") },
-  { kind: "openai_api_key", confidence: "high", priority: 90, pattern: /\bsk-(?:proj|live|test)?-[A-Za-z0-9_-]{32,}\b/g },
+  { kind: "openai_api_key", confidence: "high", priority: 90, pattern: /\bsk-[A-Za-z0-9_-]{32,}/g },
   { kind: "stripe_secret_key", confidence: "high", priority: 90, pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
   // Preserve literal-assignment detection, including quoted passphrases.
   // A narrowly recognized quoted handling-status description is not the

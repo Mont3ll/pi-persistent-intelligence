@@ -180,3 +180,9 @@ When stable L2 records accumulate into recognizable patterns, `/meta-consolidati
 Repeated local preferences must match conservatively within the same scope. When opposing wording is detected, reject the obsolete pending candidate before applying the remaining one. For legacy mixed or unverifiable recurrence, reject the affected candidate and restate the intended instruction in a fresh session. PI preserves historical evidence and does not automatically split it or change existing canonical records.
 
 Session-end model consolidation requires both `llm.enabled` and `llm.sessionConsolidation` to be true.
+
+### Local project context
+
+In the default path, short standalone statements such as “Our project uses Bun”, “We migrated from SQLite to PostgreSQL”, “We decided to keep local storage” and “Our long-running objective is to stay under 64 MB” can enter the project inbox without a model. PI needs a matching persisted user entry. It keeps the objective and its constraints together as a factual description of the project's goal.
+
+Review these suggestions in `/curate-memory`. Explicit selection and fresh transcript verification are required for retention as context. This path does not issue instructions, infer task completion, or replace older decisions automatically. It recognizes a limited set of English forms.

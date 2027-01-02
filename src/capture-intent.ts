@@ -145,3 +145,12 @@ export function classifyCaptureIntent(rawText: string): CaptureIntentDecision {
 
   return decision("not_memory", 0.4, "temporary", text, ["no_durable_intent"]);
 }
+
+// Local inbox suggestions only. Keep the complete statement, including
+// constraints, and leave questions, temporary work and mixed turns alone.
+export function localProjectContext(raw: string): "project_fact" | "project_objective" | undefined {
+  const text = raw.trim();
+  if (text.length > 300 || /[\r\n?!;]|[.]\s|\b(?:maybe|might|could|if|today|currently|temporarily|this week|for now|for this session|for this task|for the moment|just for|please|always|never|must|should|do not|don't)\b/i.test(text)) return;
+  if (/^(?:our|the project['’]s|this project['’]s) (?:(?:long[- ]running|long[- ]term|primary|project|main) )?(?:goal|objective) is to \w/i.test(text)) return "project_objective";
+  if (/^(?:our (?:project|repository|repo|codebase|service|application|app) (?:uses|runs on|is built (?:on|with)|stores)\b|we (?:have )?(?:migrated|switched) from .+ to\b|we (?:have )?(?:decided to|chose|settled on)\b) \S/i.test(text)) return "project_fact";
+}

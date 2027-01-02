@@ -17,7 +17,7 @@ describe("lifecycle handler factory", () => {
     expect(Object.keys(handlers)).toEqual(["sessionStart", "beforeAgentStart", "agentEnd", "sessionShutdown"]);
   });
 
-  test("does not buffer or capture synthetic skill messages", async () => {
+  test("excludes skill messages and secret-bearing turns from session buffers", async () => {
     const root = mkdtempSync(join(tmpdir(), "pi-lifecycle-synthetic-"));
     roots.push(root);
     const state = {
@@ -35,11 +35,14 @@ describe("lifecycle handler factory", () => {
       syncFtsAfterPatch: () => {},
     });
 
+    const sensitive = "Our project uses token sk-" + "a".repeat(32);
     await handlers.agentEnd({
-      messages: [{ role: "user", content: '  <skill name="release">Always publish after tagging.</skill>' }],
+      messages: [{ role: "user", content: '  <skill name="release">Always publish after tagging.</skill>' },
+        { role: "user", content: sensitive }, { role: "assistant", content: sensitive }],
       session_id: "session-test",
     });
 
     expect(state.pendingUserMessages).toEqual([]);
+    expect(state.pendingAssistantMessages).toEqual([]);
   });
 });

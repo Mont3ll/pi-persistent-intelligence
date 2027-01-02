@@ -202,3 +202,56 @@ test("opposite instructions cannot supply recurrence evidence", () => {
     }
   }
 });
+
+test("ordinary project context uses supervised fact review with persisted entry IDs", () => {
+  const dir = root();
+  const messages = [
+    "Our project uses Bun instead of npm.",
+    "We have migrated from SQLite to PostgreSQL.",
+    "Our long-running objective is to create a small reliable deployment tool under a strict memory budget.",
+    "We decided to use PostgreSQL.",
+  ];
+  for (const [index, message] of messages.entries()) {
+    const input = { session_id: "s1", turn_id: "runtime" + index, message, actions: [],
+      launch_cwd: "/projects/repo-a", resolver, now: "2026-07-26T00:00:00Z",
+      persistedUserTurn: () => ({ turnId: "entry" + index, text: message }) };
+    expect(processCaptureTurn(dir, input).candidates_created).toBe(1);
+    expect(processCaptureTurn(dir, input).skipped_checkpointed).toBe(true);
+  }
+  const rows = listCandidates(dir);
+  expect(rows.map(row => row.text)).toEqual(messages);
+  for (const [index, row] of rows.entries()) {
+    expect(row.memory_kind).toBe("fact");
+    expect(row.promotion_eligibility).toBe("review_only");
+    expect(row.scope_targets?.[0]?.project).toBe("repo-a");
+    expect(row.capture_source?.turn_id).toBe("entry" + index);
+    expect(row.ruleType).toBeUndefined();
+  }
+});
+
+test("unresolved sources, tentative goals and temporary work do not create project facts", () => {
+  const dir = root();
+  const messages = ["Our project uses Bun.", "Our project uses Bun.", "Our project uses Bun?",
+    "Our goal is to test this today.", "Implement supporting work for the deployer.",
+    "Return to the original objective and constraints.", "Our project uses Bun. Delete the logs."];
+  for (const [i, message] of messages.entries()) {
+    processCaptureTurn(dir, { session_id: "s1", turn_id: "t" + i, message, actions: [],
+      launch_cwd: "/projects/repo-a", resolver, now: "2026-07-26T00:00:00Z",
+      persistedUserTurn: () => i === 0 ? null : { turnId: "entry" + i, text: i === 1 ? "different" : message } });
+  }
+  expect(listCandidates(dir)).toHaveLength(0);
+});
+
+test("legacy-shaped secrets never enter local fact storage or its review fence", () => {
+  const dir = root();
+  const message = "Our project uses token sk-" + "a".repeat(32) + ".";
+  const result = processCaptureTurn(dir, {
+    session_id: "s1", turn_id: "t1", message, actions: [], resolver,
+    launch_cwd: "/projects/repo-a", now: "2026-07-26T00:00:00Z",
+    persistedUserTurn: () => ({ turnId: "entry1", text: message }),
+  });
+  expect(result.rejected).toBe(1);
+  expect(listCaptureEvents(dir)[0]?.reason).toBe("secret_detected");
+  expect(listCandidates(dir)).toHaveLength(0);
+  expect(readEvidenceRecords(dir)).toHaveLength(0);
+});
