@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { appendSessionActivity, collectSessionActivity, type CaptureActivityAction } from "./capture-activity";
 import { hasProcessedMessage, readCaptureCheckpoint, writeCaptureCheckpoint } from "./capture-checkpoint";
-import { classifyCaptureIntent } from "./capture-intent";
+import { materializeSemanticCaptureCandidates } from "./semantic-capture-materialize";
+import { classifyCaptureIntent, localProjectContext } from "./capture-intent";
 import { buildCaptureSourceAttribution } from "./capture-provenance";
 import { appendOrReinforceCandidate, findExactActiveCanonical, normalizedPreferenceKey } from "./capture-recurrence";
 import { resolveCaptureScopes } from "./capture-scope";
@@ -23,6 +24,7 @@ export interface CaptureTurnInput {
   launch_cwd: string;
   actions: CaptureActivityAction[];
   resolver?: (path: string) => ProjectIdentity;
+  persistedUserTurn?: () => { turnId: string; text: string } | null;
   explicit_project_mentions?: string[];
   now?: string;
 }
@@ -43,7 +45,7 @@ export interface CaptureEvent {
   turn_id: string;
   message_hash: string;
   outcome: CaptureEventOutcome;
-  intent: CaptureIntent;
+  intent: CaptureIntent | "project_fact" | "project_objective";
   reason: string;
   scope_types: string[];
   created_at: string;
@@ -101,6 +103,7 @@ export function processCaptureTurn(root: string, input: CaptureTurnInput): Captu
 
   const result = emptyResult(input.turn_id);
   const intent = classifyCaptureIntent(input.message);
+  const context = intent.reasons[0] === "no_durable_intent" ? localProjectContext(input.message) : undefined;
   let outcome: CaptureEventOutcome = "rejected";
   let reason = intent.reasons[0] ?? "not_memory";
   let scopes: CaptureScopeTarget[] = [];
@@ -113,6 +116,45 @@ export function processCaptureTurn(root: string, input: CaptureTurnInput): Captu
     result.daily_only++;
     outcome = "daily_only";
     reason = "temporary_instruction";
+  } else if (context) {
+    // Use the host entry identity, never the checkpoint timestamp or a
+    // guessed ID. Existing fact review rechecks the transcript at apply.
+    try {
+      const turn = input.persistedUserTurn?.();
+      const projectId = (input.resolver ?? resolveProjectIdentity)(input.launch_cwd).project_id;
+      if (!turn || !turn.turnId || turn.text !== input.message || !projectId || scanSecrets(turn.text).findings.length) {
+        result.rejected++;
+        reason = "project_context_source_unavailable";
+      } else {
+        const original = { sessionId: input.session_id, turnId: turn.turnId, text: turn.text };
+        const sourceSha256 = hash(turn.text);
+        const quote = turn.text.trim();
+        const start = turn.text.indexOf(quote);
+        const summary = materializeSemanticCaptureCandidates(root, original, {
+          sourceSessionId: original.sessionId, sourceTurnId: original.turnId, sourceSha256,
+          typedReviewProjectId: projectId, outcome: "proposed", canonicalWrites: 0,
+          automaticPromotionAuthorized: false,
+          entries: [{ start, end: start + quote.length, quote, projectId,
+            originalSourceSha256: sourceSha256, proposedMemoryKind: "fact",
+            route: "review_required", reason: "fact_requires_review", automaticPromotionAuthorized: false }],
+        }, projectId, now);
+        result.candidates_created = summary.created;
+        result.already_represented = summary.already_present;
+        result.rejected = summary.rejected + summary.held;
+        outcome = summary.created ? "candidate_created" : summary.already_present ? "candidate_already_represented" : "rejected";
+        reason = result.rejected ? "project_context_held" : context;
+        scopes = [{ type: "project", project: projectId, confidence: 0.9, basis: ["session_project"] }];
+      }
+    } catch {
+      // Leave this turn retryable after writer contention or recovery.
+      appendCaptureEvent(root, {
+        id: "capture_event_" + hash(input.session_id + ":" + input.turn_id + ":" + messageHash).slice(0, 20),
+        session_id: input.session_id, turn_id: input.turn_id, message_hash: messageHash,
+        outcome: "rejected", intent: context, reason: "project_context_capture_failed", scope_types: [], created_at: now,
+      });
+      result.rejected++;
+      return result;
+    }
   } else if (intent.intent === "not_memory") {
     result.rejected++;
   } else {
@@ -227,7 +269,7 @@ export function processCaptureTurn(root: string, input: CaptureTurnInput): Captu
     turn_id: input.turn_id,
     message_hash: messageHash,
     outcome,
-    intent: intent.intent,
+    intent: context ?? intent.intent,
     reason,
     scope_types: scopes.map((scope) => scope.type),
     created_at: now,

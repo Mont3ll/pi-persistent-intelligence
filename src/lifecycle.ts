@@ -635,6 +635,11 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
               processCaptureTurn(state.root, {
                 session_id: captureSessionId,
                 turn_id: messageTurnId,
+                persistedUserTurn: () => {
+                  const manager = ctx?.sessionManager;
+                  return identity.identity_quality === "observed_session_id" && manager?.getSessionId?.() === captureSessionId
+                    ? resolvePersistedSemanticUserTurn(manager, msg) : null;
+                },
                 message: text,
                 launch_cwd: state.sessionCwd,
                 actions: captureActions,
