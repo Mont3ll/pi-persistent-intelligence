@@ -63,3 +63,38 @@ test("committed normalized responses score under original IDs in both arms",()=>
     expect(()=>inspectHistoricalRegression("typed",raw,sha256(raw),{...c,scoringManifest:"c".repeat(64)})).toThrow();
   }finally{rmSync(registry,{recursive:true,force:true});}
 });
+
+test("sanitized canonical null retains telemetry and scores invalid in both arms",()=>{
+  const registry=realpathSync(mkdtempSync(join(tmpdir(),"historical-")));
+  try{
+    const corpus=JSON.stringify({id:"canonical-original",group:"g",partition:"holdout",
+      candidate:"Keep logs.",rules:[{scope:"project",layer:"L2",appliesWhen:[],doesNotApplyWhen:[],
+        exceptions:[],statement:"Delete logs."}],expected:["contradicts"]});
+    const {cases,scoringManifest}=prepareHistoricalRegression("canonical",corpus,sha256(corpus));
+    const envelope={response:null,telemetry:{provider:"openai-codex",
+      model:"gpt-6.1-terra",api:"openai-codex-responses",thinkingLevel:"low",
+      providerThinkingLevel:"low",observedFetches:1,reportedThinkingLevel:"low",
+      reportedProviderThinkingLevel:"low",usage:{input:12,output:4,cacheRead:0,cacheWrite:0,totalTokens:16,reasoning:2}}};
+    const preload=join(registry,"fixture.ts"),auth=join(registry,"fake");
+    writeFileSync(auth,"{}");
+    writeFileSync(preload,'import {writeFileSync} from "node:fs";writeFileSync(1,'+
+      JSON.stringify(JSON.stringify(envelope))+');process.exit(0);');
+    const c:CampaignConfig={registry,transport:{mode:"synthetic",preload},scoringManifest,
+      sourceCommit:"a".repeat(40),dependencyManifest:"b".repeat(64),maxAttempts:2,
+      maxFrameBytes:128000,maxTotalFrameBytes:256000,maxInputBytes:128000,
+      maxOutputBytes:16000,maxTotalOutputBytes:32000,timeoutMs:5000};
+    const {identity}=campaignManifest(cases,c);
+    executeCampaign(cases,c,{identity,mode:"synthetic",reviewedSynthetic:true,
+      includedOnly:true,allowanceConfirmed:true,expiresAt:Date.now()+60000},auth);
+    const result=inspectHistoricalRegression("canonical",corpus,sha256(corpus),c);
+    expect(result.summary.complete).toBe(true);
+    expect(result.summary.sealed).toBe(true);
+    expect(result.summary.reportedTokens).toBe(32);
+    expect(result.summary.attempts.map(a=>a.state)).toEqual(["returned","returned"]);
+    for(const arm of [result.baseline,result.challenge]){
+      expect(arm.metrics.counts).toMatchObject({invalidResponses:1,missingResponses:0,
+        validResponses:0,correctRelations:0,fallbackHolds:1,validCorrectHold:0});
+      expect(arm.predictionHash).toBe(sha256(JSON.stringify({id:"canonical-original",response:null})+"\n"));
+    }
+  }finally{rmSync(registry,{recursive:true,force:true});}
+});

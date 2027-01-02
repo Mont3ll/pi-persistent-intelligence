@@ -9,3 +9,7 @@ inspectHistoricalRegression uses the same corpus and config. It only inspects ex
 Treat the evidence reader and full reports as restricted synthetic material. Only the existing summary is returned by ordinary campaign inspection. The controller hash changes with this revision. Preserve prior checkout and registry identities for prior evidence. Use fresh private registries for synthetic tests.
 
 No actual historical execution, authorization, activation or threshold changes. The two original corpus hashes must be checked externally. Do not interpret valid hold fallback as genuine semantic success. Route counts are advisory and cannot authorize retention.
+
+## Invalid canonical exchanges
+
+A successful canonical worker envelope with validated telemetry, no typed diagnostic and a null response records a returned exchange. The replay sample uses the JSON text null. The historical prediction retains the original null value. Both scorers must withhold semantic credit. Conservative fallback remains a separate governance outcome. Continue to the next scheduled arm without retry. Worker failure, malformed telemetry and missing or uncommitted evidence remain separate outcomes. Campaign completion measures committed returns, not semantic validity.

@@ -131,7 +131,10 @@ export function typedReplayResponse(payload:string,response:unknown,diagnostic:s
 
 function decode(raw:string,task:ReturnType<typeof prepareReplay>["tasks"][number]){
   const result=readSubscriptionResult(JSON.parse(raw));
-  const response=task.kind==="canonical"?result.response:
+  // A completed canonical exchange can carry the worker's sanitized null.
+  // Replay needs text. Historical predictions retain the actual JSON null.
+  const response=task.kind==="canonical"?
+    (result.response===null && result.diagnostic===undefined?"null":result.response):
     typedReplayResponse(task.payload,result.response,result.diagnostic);
   if(typeof response!=="string")throw Error("campaign_response");
   return {response,telemetry:result.telemetry};
