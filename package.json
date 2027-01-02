@@ -23,13 +23,6 @@
   "files": [
     "index.ts",
     "src",
-    "scripts/r4-pi-semantic-worker.ts",
-    "scripts/r4-semantic-evaluate.ts",
-    "scripts/r4-semantic-score.ts",
-    "scripts/r4-semantic-run.ts",
-    "scripts/r4-canonical-score.ts",
-    "scripts/r4-canonical-run.ts",
-    "scripts/r4-subscription-run.ts",
     "skills",
     "docs/wiki",
     "docs/retain-recall-reflect.md",

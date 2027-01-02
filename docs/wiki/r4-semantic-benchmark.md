@@ -8,7 +8,7 @@ Use local JSONL gold rows with `id`, `group` (independently assigned related-exa
 
 Predictions are JSONL {id,response}, with response equal to the original semantic response envelope (version, sourceHash, outcome, propositions). Only selected partition IDs are accepted. Missing responses remain in the denominator, including a wholly empty prediction JSONL file. A missing file is an input error, not an empty result. Explicit abstentions and invalid envelopes are separate. This tool does not generate responses: model runs require separate approved data/provider/spend controls. No real provider or private corpus is authorized by this branch.
 
-Run from the repo or installed package directory:
+Run from a repository checkout. These tools are excluded from the extension package.
 
 ```sh
 bun scripts/r4-semantic-score.ts /local/gold.jsonl /local/predictions.jsonl development

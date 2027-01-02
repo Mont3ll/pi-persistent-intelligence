@@ -67,6 +67,11 @@ The queue command is registered even when queued typed review is disabled (the d
 | Command | Description |
 |---|---|
 | `/memory-semantic-queue promotion-status [offset]` | Show experimental promotion job outcomes and separate cumulative assessment reservations. Does not dispatch work. |
+| `/memory-semantic-queue exchange-status` | Inspect assessment exchange outcomes without starting work. |
+| `/memory-semantic-queue promotion-preflight` | Check the current project's promotion configuration without dispatching an assessment. |
+| `/memory-semantic-queue privacy-sweep` | Hold pending jobs linked to deleted or redacted evidence. Transcripts and receipts remain intact. |
+| `/memory-semantic-queue promotion-discard <id>` | Hold a pending promotion before it starts. |
+| `/memory-semantic-queue promotion-acknowledge <id> --workers-stopped` | After stopping all workers, hold an interrupted promotion without retrying or refunding its reservation. |
 | `/memory-semantic-queue status [offset]` | Inspect counts, attempt cap, and up to 100 job IDs with states and reasons per page; no raw source text or transcript paths. Omit the subcommand for status. |
 | `/memory-semantic-queue drain` | In a primary interactive host, process at most one admitted pending assessment in the currently approved project. Requires explicit project, store, provider and data-transmission approval; respects the persistent attempt cap and review-only materialization. |
 | `/memory-semantic-queue discard <id>` | Hold an unstarted pending job without dispatching an assessment. |
