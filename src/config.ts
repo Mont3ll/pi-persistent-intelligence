@@ -30,7 +30,7 @@ export interface PiMemoryConfig {
     inboxPromptThreshold: number;
   };
   maintainer: { semiStableDecay: number; stableDecay: number; mode: "propose" | "supervised" | "auto" };
-  llm: { enabled: boolean; model: string | null; instructions?: string; command?: string | null };
+  llm: { enabled: boolean; sessionConsolidation?: boolean; model: string | null; instructions?: string; command?: string | null };
   vault: { enabled: boolean; path: string | null; reportOnly: boolean };
   governance: { mode: "compatibility" | "strict" };
   piGovernance: { enabled: boolean; mode: "external"; command: string | null; store: string | null; namespace: string };

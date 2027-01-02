@@ -174,3 +174,9 @@ Deletion is described in [Deletion and Privacy](deletion-and-privacy.md).
 ## Meta-consolidation
 
 When stable L2 records accumulate into recognizable patterns, `/meta-consolidation` clusters them and proposes review-only L1 candidates. These are never applied automatically. See [Meta-Consolidation](meta-consolidation.md) for details.
+
+### Conflicting pending instructions
+
+Repeated local preferences must match conservatively within the same scope. When opposing wording is detected, reject the obsolete pending candidate before applying the remaining one. For legacy mixed or unverifiable recurrence, reject the affected candidate and restate the intended instruction in a fresh session. PI preserves historical evidence and does not automatically split it or change existing canonical records.
+
+Session-end model consolidation requires both `llm.enabled` and `llm.sessionConsolidation` to be true.

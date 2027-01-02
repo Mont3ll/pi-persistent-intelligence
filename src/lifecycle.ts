@@ -710,10 +710,11 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
 
       // LLM consolidation — extracts candidates to inbox, deduped by Jaccard
       const cfg = loadConfig(state.root);
-      const consolidationModel = dependencies.resolveConsolidationModel(state.lastObservedModel);
       let consolidationResult: ConsolidationResult | null = null;
 
-      if (!managed() && !typedSession && !typedReviewEnabled(state.root) && state.pendingUserMessages.length >= 3) {
+      if (cfg.llm.enabled === true && cfg.llm.sessionConsolidation === true &&
+          !managed() && !typedSession && !typedReviewEnabled(state.root) && state.pendingUserMessages.length >= 3) {
+        const consolidationModel = dependencies.resolveConsolidationModel(state.lastObservedModel);
         consolidationResult = await runConsolidation(
           state.root, state.pendingUserMessages, state.pendingAssistantMessages,
           todayString(), state.sessionCwd, pi, consolidationModel.model,
