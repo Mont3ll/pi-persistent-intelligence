@@ -31,6 +31,7 @@ import { promoteSemanticTurnAutomatically } from "./semantic-auto-promote";
 import { configuredSemanticAutoAdapter, configuredTypedReviewAdapter, resolvePersistedSemanticUserTurn, type SemanticSessionManager } from "./semantic-host-capture";
 import {holdRedactedSources,bindSyntheticSessionPolicy,type SyntheticHostPromotion,runSyntheticPromotionCheckpoint,enqueueSyntheticHostTurn,typedReviewEnabled,enqueueTypedReview,drainTypedReview,typedReviewStatus} from "./semantic-review-queue";
 import { resolveProjectIdentity } from "./profile";
+import { scanSecrets, shouldBlockPersistence } from "./secret-scanner";
 import { isSyntheticCaptureContext } from "./capture-intent";
 import { resolveCaptureSessionIdentity } from "./capture-provenance";
 import { buildInboxRejectionPatch } from "./inbox-rejection";
@@ -575,7 +576,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
         if(!live(eventEpoch))return;
         if (msg.role === "user" && !msg.customType) {
           const text = dependencies.extractText(msg.content);
-          if (text.trim() && !isSyntheticCaptureContext(text)) {
+          if (text.trim() && !isSyntheticCaptureContext(text) && !shouldBlockPersistence(scanSecrets(text))) {
             state.pendingUserMessages.push(text);
             if (state.pendingUserMessages.length > 60) state.pendingUserMessages.shift();
 
@@ -679,7 +680,7 @@ export function createLifecycleHandlers(pi: LifecycleApi, state: LifecycleState,
           const observed = dependencies.extractMessageModel(msg);
           if (observed) state.lastObservedModel = observed;
           const text = dependencies.extractText(msg.content);
-          if (text.trim()) {
+          if (text.trim() && !shouldBlockPersistence(scanSecrets(text))) {
             state.pendingAssistantMessages.push(text);
             if (state.pendingAssistantMessages.length > 60) state.pendingAssistantMessages.shift();
           }

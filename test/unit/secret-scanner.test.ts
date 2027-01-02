@@ -84,3 +84,16 @@ describe("credential literal privacy coverage",()=>{
   expect(shouldBlockPersistence(scanSecrets('The password is "a synthetic literal passphrase".'))).toBe(true);
   expect(shouldBlockPersistence(scanSecrets('PASSWORD="managed externally"'))).toBe(true);
  });
+
+test("blocks and fully redacts bare and scoped key shapes without an assignment", () => {
+  for (const prefix of ["sk-", "sk-proj-", "sk-live-", "sk-test-"]) {
+    for (const end of ["Z", "-", "_"]) {
+      const token = prefix + "a".repeat(31) + end;
+      const scan = scanSecrets("Our project uses token " + token + ".");
+      expect(shouldBlockPersistence(scan)).toBe(true);
+      expect(scan.findings[0]?.kind).toBe("openai_api_key");
+      expect(scan.redacted).toBe("Our project uses token " + scan.findings[0]?.redaction + ".");
+    }
+  }
+  expect(scanSecrets("Our project uses sk-tools.").findings).toHaveLength(0);
+});

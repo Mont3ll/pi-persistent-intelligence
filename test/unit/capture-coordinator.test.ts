@@ -241,3 +241,17 @@ test("unresolved sources, tentative goals and temporary work do not create proje
   }
   expect(listCandidates(dir)).toHaveLength(0);
 });
+
+test("legacy-shaped secrets never enter local fact storage or its review fence", () => {
+  const dir = root();
+  const message = "Our project uses token sk-" + "a".repeat(32) + ".";
+  const result = processCaptureTurn(dir, {
+    session_id: "s1", turn_id: "t1", message, actions: [], resolver,
+    launch_cwd: "/projects/repo-a", now: "2026-07-26T00:00:00Z",
+    persistedUserTurn: () => ({ turnId: "entry1", text: message }),
+  });
+  expect(result.rejected).toBe(1);
+  expect(listCaptureEvents(dir)[0]?.reason).toBe("secret_detected");
+  expect(listCandidates(dir)).toHaveLength(0);
+  expect(readEvidenceRecords(dir)).toHaveLength(0);
+});
