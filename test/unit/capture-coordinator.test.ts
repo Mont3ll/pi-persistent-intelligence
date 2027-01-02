@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listCaptureEvents, processCaptureTurn } from "../../src/capture-coordinator";
+import { recurrenceHold } from "../../src/capture-recurrence";
 import { listCandidates } from "../../src/inbox";
 import { readEvidenceRecords } from "../../src/evidence";
 import type { ProjectIdentity } from "../../src/types";
@@ -178,4 +179,26 @@ describe("capture coordinator", () => {
     expect(result.rejected).toBe(1);
     expect(listCandidates(dir)).toHaveLength(0);
   });
+});
+
+test("opposite instructions cannot supply recurrence evidence", () => {
+  for (const first of ["Always", "Never"]) {
+    const dir = root();
+    const words = [first, first, first === "Always" ? "Never" : "Always"];
+    for (const [index, word] of words.entries()) {
+      processCaptureTurn(dir, {
+        session_id: "s1", turn_id: "t" + index,
+        message: word + " run the typecheck before submitting changes.",
+        launch_cwd: "/projects/repo-a", actions: [], resolver, now: "2026-07-26T00:00:00Z",
+      });
+    }
+    const rows = listCandidates(dir);
+    const evidence = readEvidenceRecords(dir);
+    expect(rows.map(row => row.recurrence_count)).toEqual([2, 1]);
+    expect(rows.map(row => row.evidence_refs.length)).toEqual([2, 1]);
+    for (const row of rows) {
+      expect(recurrenceHold(row, rows, evidence)).toBe("pending_conflict");
+      for (const id of row.evidence_refs) expect(evidence.find(item => item.id === id)?.source_summary).toBe(row.text);
+    }
+  }
 });

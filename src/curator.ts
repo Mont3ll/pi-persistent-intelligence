@@ -1,3 +1,4 @@
+import { recurrenceHold } from "./capture-recurrence";
 import { createHash } from "node:crypto";
 import { listCandidates } from "./inbox";
 import { loadActiveRecords } from "./store";
@@ -297,6 +298,7 @@ function buildPatch(root: string, options: CurateOptions, llmContradictions = ne
   const activeRecords = loadActiveRecords(root);
   const activeIds = new Set(activeRecords.map((record) => record.id));
   const existingEvidence = readEvidenceRecords(root);
+  const pending = listCandidates(root);
 
   let opIndex = 0;
   const ops: PatchOp[] = eligible.flatMap((rawCandidate) => {
@@ -388,12 +390,13 @@ function buildPatch(root: string, options: CurateOptions, llmContradictions = ne
       const evidenceDecision = sourceProofs.get(rawCandidate)
         ?? decideTrustedAutoEvidenceEligibility(candidate, existingEvidence, curatorConfig, options.trustedTranscriptOptions);
       const evidenceCountMeetsConfiguredFloor = evidenceDecision.eligible;
-      const autoApplyEligible = evidenceCountMeetsConfiguredFloor
+      const recurrence = recurrenceHold(rawCandidate, pending, existingEvidence);
+      const autoApplyEligible = !recurrence && evidenceCountMeetsConfiguredFloor
         && !hasSemanticReviewLineage(candidate, existingEvidence) // include independently persisted evidence taint
         && !isGlobalPreference
         && currentPolicyAllowsAutoApply(candidate)
         && isAutoApplyEligibleCandidate(candidate, options.governanceMode ?? "compatibility");
-      const holdCodes: string[] = [];
+      const holdCodes: string[] = recurrence ? [recurrence] : [];
       if (!evidenceCountMeetsConfiguredFloor) holdCodes.push("below_configured_evidence_floor");
       if (isGlobalPreference) holdCodes.push("global_preference_review");
       if (!currentPolicyAllowsAutoApply(candidate)) holdCodes.push("current_capture_policy");

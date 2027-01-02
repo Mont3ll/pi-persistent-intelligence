@@ -8,7 +8,7 @@ Source agent owns source inspection, implementation, test authorship, documentat
 
 ## Distribution
 
-Ship the two documented R4 evaluation entry points and the offline proposition scorer, not arbitrary development scripts. Test manifest contract now; actual npm pack, byte parity, isolated consumer import, worker SDK resolution and no-credential/no-provider controls remain environment-dependent. Package version and extension entry points unchanged. No SDK auto-install or model selection introduced. Worker/evaluator remain experiments, not production-ready.
+The extension package excludes evaluation commands. Run them in an isolated source checkout with independently verified SDK resolution.
 
 ## Next implementation batch (in progress)
 

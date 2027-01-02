@@ -1,4 +1,4 @@
-import { normalizedPreferenceKey } from "./capture-recurrence";
+import { preferenceTopic } from "./capture-recurrence";
 import type { CaptureCandidate, MemoryRecord } from "./types";
 
 /** A deliberately conservative lexical *review trigger*, never a semantic
@@ -9,7 +9,7 @@ const NON_TOPIC = new Set(["the", "and", "for", "this", "that", "with", "from",
   "all", "across", "project", "projects", "repository", "repositories", "repo",
   "global", "every", "our", "your", "should", "must", "going", "forward"]);
 function terms(text: string): Set<string> {
-  return new Set(normalizedPreferenceKey(text, "project_convention").split(":")[1]!
+  return new Set(preferenceTopic(text, "project_convention").split(":")[1]!
     .split(" ").filter(t => t.length >= 3 && !NON_TOPIC.has(t)));
 }
 export function hasSemanticOverlapHold(candidate: CaptureCandidate, records: readonly MemoryRecord[]): boolean {

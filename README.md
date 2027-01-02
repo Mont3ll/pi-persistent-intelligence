@@ -207,6 +207,8 @@ Disabled standalone mode is valid.
 
 ## External evaluation
 
+Benchmark scripts and evaluation workers run from a source checkout. The installed extension omits them. Ordinary memory capture, review and recall need no campaign setup or signing key. See [queue commands](docs/commands.md) for optional processing and recovery controls.
+
 The repository includes a fingerprint-gated harness for AMA-Bench, LongMemEval-V2, and MemoryArena compatibility checks. It keeps production and diagnostic tracks separate and never runs external models during ordinary release checks. See [External agent-memory benchmarks](docs/wiki/external-benchmarks.md).
 
 ## Development

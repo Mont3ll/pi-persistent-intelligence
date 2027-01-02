@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { listCandidates, replaceCandidates } from "./inbox";
 import { readEvidenceRecords } from "./evidence";
 import { hasSemanticReviewLineage } from "./semantic-lineage";
@@ -12,10 +13,10 @@ function canonicalScopes(scopes: CaptureScopeTarget[] | undefined): string {
     .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 }
 
-export function normalizedPreferenceKey(text: string, intent: CaptureIntent): string {
+export function preferenceTopic(text: string, intent: CaptureIntent): string {
   const normalized = text.toLowerCase()
-    .replace(/em[ -]?dashes?/g, "em dash")
-    .replace(/en[ -]?dashes?/g, "en dash")
+    .replace(/em[ -]?dash(?:es)?/g, "em dash")
+    .replace(/en[ -]?dash(?:es)?/g, "en dash")
     .replace(/\b(?:please|always|never|avoid|avoiding|do not|don't|use|prefer|my preference is|i prefer|when writing for me|for all my writing|entirely)\b/g, " ")
     .replace(/[^a-z0-9]+/g, " ")
     .trim()
@@ -23,9 +24,54 @@ export function normalizedPreferenceKey(text: string, intent: CaptureIntent): st
   return `${intent}:${normalized}`;
 }
 
+// Recurrence grants trust. Only normalize presentation and the narrow
+// equivalent negative preference forms already supported by capture.
+export function normalizedPreferenceKey(text: string, intent: CaptureIntent): string {
+  const statement = text.trim().replace(/\s+/g, " ").replace(/[’]/g, "'")
+    .replace(/^please\s+/i, "")
+    .replace(/^(?:avoid(?:ing)?|never use|do not use|don't use)\s+(em|en)[ -]?dash(?:es)?(?: entirely| when writing for me)?(?=[ .!]|$)/i,
+      (_, kind: string) => "avoid " + kind.toLowerCase() + " dash");
+  return intent + ":v2:" + createHash("sha256").update(statement).digest("hex");
+}
+
+function keyFor(c: CaptureCandidate): string {
+  const source = c.capture_source;
+  if (source && "original_character_count" in source && source.original_character_count > 300) return "excerpt:" + c.id;
+  return normalizedPreferenceKey(c.text, c.capture_intent ?? "behavior_correction");
+}
+
+// Legacy merged references cannot be separated by trusting their old key.
+// Keep the original evidence intact and require rejection and fresh capture.
+export function recurrenceHold(c: CaptureCandidate, rows: CaptureCandidate[],
+  evidence: ReturnType<typeof readEvidenceRecords>): "mixed_recurrence" | "pending_conflict" | undefined {
+  if (!c.id.startsWith("cap_pref_") || !c.capture_intent) return;
+  if ((c.recurrence_count ?? 1) > 1 || c.evidence_refs.length > 1) {
+    const refs = new Set(c.evidence_refs);
+    const seen = new Set<string>();
+    const key = keyFor(c);
+    if (refs.size < (c.recurrence_count ?? 1) || refs.size !== c.evidence_refs.length ||
+        (c.evidence_ids ?? []).some(id => !refs.has(id))) return "mixed_recurrence";
+    for (const item of evidence) {
+      if (!refs.has(item.id)) continue;
+      if (seen.has(item.id) || !item.source_summary || item.source_summary.length >= 300 ||
+          (item.redaction_status && item.redaction_status !== "none") ||
+          normalizedPreferenceKey(item.source_summary, c.capture_intent) !== key) return "mixed_recurrence";
+      seen.add(item.id);
+    }
+    if (seen.size !== refs.size) return "mixed_recurrence";
+  }
+  const scope = canonicalScopes(c.scope_targets);
+  const topic = (text: string) => preferenceTopic(text.replace(/’/g, "'"), "behavior_correction")
+    .replace(/\b(?:not|must|should)\b/g, "").replace(/\s+/g, " ").trim();
+  const subject = topic(c.text);
+  if (rows.some(other => other.status === "new" && other.id !== c.id &&
+      other.id.startsWith("cap_pref_") && canonicalScopes(other.scope_targets) === scope &&
+      topic(other.text) === subject && keyFor(other) !== keyFor(c))) return "pending_conflict";
+}
+
 /**
  * Conservative canonical equivalence gate: exact normalized statement and
- * exact single-scope identity. Do NOT reuse normalizedPreferenceKey here:
+ * exact single-scope identity. Do NOT reuse preferenceTopic here:
  * that older, loose preference key removes negations ("never", "do not")
  * and can collapse genuinely conflicting user corrections.
  *
@@ -109,13 +155,14 @@ export function findEquivalentCandidate(
   return listCandidates(root).find((candidate) =>
     candidate.status === "new"
     && !hasSemanticReviewLineage(candidate, evidence)
-    && candidate.normalized_preference_key === key
+    && candidate.normalized_preference_key !== undefined && keyFor(candidate) === key
+    && !recurrenceHold(candidate, [], evidence)
     && canonicalScopes(candidate.scope_targets) === expectedScopes
   ) ?? null;
 }
 
 export function appendOrReinforceCandidate(root: string, incoming: CaptureCandidate): { action: "created" | "reinforced"; candidate: CaptureCandidate } {
-  const key = incoming.normalized_preference_key ?? normalizedPreferenceKey(incoming.text, incoming.capture_intent ?? "behavior_correction");
+  const key = keyFor(incoming);
   const rows = listCandidates(root);
   const evidence = readEvidenceRecords(root);
   const semanticIncoming = hasSemanticReviewLineage(incoming, evidence);
@@ -127,7 +174,7 @@ export function appendOrReinforceCandidate(root: string, incoming: CaptureCandid
   const existing = exactNew ?? exactTerminal
     ?? (semanticIncoming ? null : findEquivalentCandidate(root, key, incoming.scope_targets));
   if (!existing) {
-    const candidate = { ...incoming, normalized_preference_key: key, recurrence_count: incoming.recurrence_count ?? 1 };
+    const candidate = { ...incoming, normalized_preference_key: semanticIncoming ? incoming.normalized_preference_key ?? key : key, recurrence_count: incoming.recurrence_count ?? 1 };
     rows.push(candidate);
     replaceCandidates(root, rows);
     return { action: "created", candidate };
@@ -142,8 +189,13 @@ export function appendOrReinforceCandidate(root: string, incoming: CaptureCandid
     return { action: "reinforced", candidate: existing };
   }
 
+  if (canonicalScopes(existing.scope_targets) !== canonicalScopes(incoming.scope_targets) || keyFor(existing) !== key || recurrenceHold(existing, [], evidence) === "mixed_recurrence"
+      || (incoming.source_turn_ids?.length && incoming.source_turn_ids.every(id => existing.source_turn_ids?.includes(id)))) {
+    return { action: "reinforced", candidate: existing };
+  }
   const updated: CaptureCandidate = {
     ...existing,
+    normalized_preference_key: key,
     recurrence_count: (existing.recurrence_count ?? 1) + (incoming.recurrence_count ?? 1),
     evidence_refs: [...new Set([...existing.evidence_refs, ...incoming.evidence_refs])],
     evidence_ids: [...new Set([...(existing.evidence_ids ?? []), ...(incoming.evidence_ids ?? [])])],

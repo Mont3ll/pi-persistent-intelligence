@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendCandidate, listCandidates } from "../../src/inbox";
-import { appendOrReinforceCandidate, normalizedPreferenceKey } from "../../src/capture-recurrence";
+import { recurrenceHold, appendOrReinforceCandidate, normalizedPreferenceKey } from "../../src/capture-recurrence";
 import type { CaptureCandidate } from "../../src/types";
 
 const dirs: string[] = [];
@@ -70,3 +70,24 @@ describe("capture recurrence", () => {
     expect(listCandidates(dir)).toHaveLength(2);
   });
 });
+
+for (const first of ["Always", "Never"]) {
+  test("opposing instructions stay separate starting with " + first, () => {
+    const dir = root();
+    const other = first === "Always" ? "Never" : "Always";
+    const tail = " run the typecheck before submitting changes.";
+    const a = candidate("cap_pref_a", first + tail, "s1");
+    const b = candidate("cap_pref_b", other + tail, "s2");
+    a.normalized_preference_key = b.normalized_preference_key;
+    appendCandidate(dir, a);
+    expect(appendOrReinforceCandidate(dir, b).action).toBe("created");
+    const rows = listCandidates(dir);
+    expect(rows.map(row => row.recurrence_count)).toEqual([1, 1]);
+    for (const row of rows) expect(recurrenceHold(row, rows, [])).toBe("pending_conflict");
+    const mixed = { ...a, evidence_refs: [...a.evidence_refs, ...b.evidence_refs], recurrence_count: 2 };
+    const evidence = [a, b].map(row => ({ id: row.evidence_refs[0], source_summary: row.text })) as Parameters<typeof recurrenceHold>[2];
+    expect(recurrenceHold(mixed, [mixed], evidence)).toBe("mixed_recurrence");
+    evidence[1].source_summary = a.text;
+    expect(recurrenceHold(mixed, [mixed], evidence)).toBeUndefined();
+  });
+}

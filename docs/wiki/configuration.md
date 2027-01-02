@@ -220,3 +220,7 @@ qmd embed
 ```
 
 Once embeddings are generated, `memory_search --mode=semantic` and `session_search --mode=semantic` use qmd.
+
+### Optional session-end model call
+
+Session-end consolidation is off by default, including after upgrades. Set both `llm.enabled` and `llm.sessionConsolidation` to true only if you consent to a separate Pi CLI invocation that may send session content to its configured provider and consume allowance. Selecting a model alone does not enable this call. Local capture works without it.

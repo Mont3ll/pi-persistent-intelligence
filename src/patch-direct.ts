@@ -1,3 +1,4 @@
+import { recurrenceHold } from "./capture-recurrence";
 import { consumeProjectFactPermit } from "./semantic-fact-promote";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -79,7 +80,8 @@ function applyDecision(root: string, op: PatchOp, generatedBy: MemoryPatch["gene
     }
   }
   if (op.candidate_id && (op.op === "add" || op.op === "supersede")) {
-    const matching = listCandidates(root).filter((item) => item.id === op.candidate_id);
+    const pending = listCandidates(root);
+    const matching = pending.filter((item) => item.id === op.candidate_id);
     const candidate = matching.find((item) => item.status === "new");
     if (matching.length > 0 && !candidate) {
       return reject("target_terminal", `Candidate ${op.candidate_id} is terminal and cannot be promoted.`);
@@ -98,6 +100,10 @@ function applyDecision(root: string, op: PatchOp, generatedBy: MemoryPatch["gene
       // policy. Neither forged metadata nor a second evidence reference may
       // silently grant automatic application before the semantic benchmark.
       const currentEvidence = readEvidenceRecords(root);
+      const recurrence = recurrenceHold(candidate, pending, currentEvidence);
+      if (recurrence) return reject("capture_policy_hold", recurrence === "mixed_recurrence"
+        ? "Mixed or unverifiable recurrence evidence. Reject this candidate and capture a fresh instruction."
+        : "Resolve conflicting pending instructions before applying this candidate.");
       const semanticLineage = hasSemanticReviewLineage(candidate, currentEvidence);
       const semanticConfig = loadConfig(root);
       const semanticAutoAllowed = authorizedFact || semanticLineage
